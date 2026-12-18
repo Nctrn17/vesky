@@ -13,8 +13,8 @@ peuvent être défaits par une IA. Un carré plein, non : il n'y a plus d'image 
 ## Ce que fait l'outil
 
 1. Tu choisis une vidéo ou une photo.
-2. La vidéo est analysée 30 fois par seconde, et un carré plein est placé sur chaque visage : noir, gris assorti au décor (photos seulement), ou émoji posé sur un carré noir. Il reste sur toutes les images.
-3. Tu vérifies : tu ajoutes un masque là où un visage a été raté, tu retires un masque posé à tort. Si un seul visage compte, « Garder seul » retire d'un coup, pour toute leur durée, les autres masques visibles sur l'image affichée ; ceux qui n'apparaissent que plus tard dans la vidéo, ou qui passent sur le visage gardé, restent en place.
+2. Vesky place un masque opaque sur chaque visage détecté. Pour une vidéo, touche le carré de style une fois pour passer du noir à « Fondu ». Ce mode peint les masques en noir avant de les colorer avec les tons environnants. Les photos proposent un gris adapté au décor. Les émojis reposent toujours sur un fond noir. Voir le [comparatif des rendus](entrainement/banc-reel/rendu.md).
+3. Tu vérifies et tu ajoutes les masques manquants. En vidéo, touche un masque automatique puis maintiens « Voir (tenir) » pour regarder dessous sur l’image en pause. Il revient dès que tu relâches. Vérifie toute sa durée avant de le retirer avec ×. « Garder seul » retire pour toute leur durée les autres masques visibles sur l’image affichée, sauf notamment ceux qui passent sur le visage gardé. Les masques absents de cette image restent en place.
 4. Le fichier est entièrement refait : le lieu, la date et le modèle du téléphone du fichier d'origine disparaissent.
 
 ## Ce que l'outil ne fait pas
@@ -49,7 +49,10 @@ Pas besoin de nous croire sur parole : chacun de ces points se vérifie sans rie
   sur plusieurs cœurs en parallèle. YuNet_n, réentraîné pour mieux voir la nuit, trouve les tout petits visages sur l'image entière (une image sur deux d'une vidéo) ;
   CenterFace trouve les autres sur l'image réduite, et pose bien moins de masques là où il n'y a pas de visage. Les images très sombres sont analysées deux fois, telles quelles et éclaircies,
   et les visages trouvés sont réunis.
-- Suivi : une seule case par visage d'une image à l'autre, agrandie de 30 %, prolongée de quelques images avant et après.
+- Le suivi agrandit la case de 30 %. Pour une piste brève et incertaine, Vesky peut raccourcir le maintien avant ou après la détection. Les images entre deux détections restent protégées comme avant. Voir les [essais de maintien adaptatif](entrainement/banc-reel/maintien.md).
+- En vidéo, les angles peuvent s’arrondir progressivement sur un visage isolé et stable quand les deux détecteurs concordent. Les masques manuels, les photos et les masques qui se chevauchent restent rectangulaires. Voir les [essais sur la forme des masques](entrainement/banc-reel/formes.md).
+- Le [banc de segmentation de tête](entrainement/banc-reel/tetes.md) reste expérimental et séparé des exports. Il peut produire un fichier HTML autonome pour mesurer la vitesse hors ligne.
+- « À vérifier » classe les masques en tenant compte de leur taille, de leur durée, du score et des confirmations de CenterFace par YuNet. Aucun masque n’est retiré par ce classement. Voir les [essais de filtrage et de vitesse de YuNet](entrainement/banc-reel/yunet.md).
 - Export rapide : le fichier d'origine est relu image par image, chaque image est masquée puis réencodée
   par l'encodeur du téléphone (WebCodecs, via Mediabunny). Plus rapide que la durée de la vidéo.
 - Export de secours, si le navigateur ne sait pas faire l'export rapide : enregistrement de l'image masquée
@@ -135,15 +138,50 @@ masques que la première, puis les deux sont exportées : les fichiers produits 
 pour octet. Le résultat ne dépend donc pas du visage d'origine, et aucun filigrane ne peut permettre de le
 retrouver. Le carré noir est peint sur l'image avant qu'elle parte à l'encodeur, qui ne voit jamais le visage.
 
-### Le bouton « Garder seul »
+### Vérifier les masques automatiques
+
+Les barres de la frise indiquent la part estimée de l'image couverte par les masques.
+Plus la barre est haute, plus la scène est cachée. « Pic » rejoint l’image la plus
+masquée. Le pourcentage compte une seule fois les masques qui se chevauchent et tient
+compte de tes corrections. Un pic peut simplement correspondre à une foule.
+
+Vesky stabilise les petits mouvements des bords des masques vidéo en comblant les
+retraits d'une ou deux images. La correction ajoute au maximum quatre pixels par bord.
+Elle conserve la zone déjà protégée. Les photos et les masques manuels restent inchangés.
+
+En vidéo, « À vérifier » propose jusqu’à cinq masques selon leur largeur, leur durée
+et les scores de détection. Le trait jaune en haut de la frise indique la durée du suivi sélectionné.
+Vérifie tout ce passage avant de retirer le masque, car le suivi peut changer de personne.
+Les autres restent accessibles en touchant directement l’image.
+Si « Même zone » apparaît au-dessus de la frise, touche ce bouton pour revoir une détection proche
+avant ou après une interruption. La flèche indique le sens. Vesky tient compte du déplacement estimé
+de la caméra. Ce peut être un autre visage. Le saut ne modifie aucun masque et ne relie pas les retraits
+de deux suivis distincts. Voir les [essais sur les réapparitions](entrainement/banc-reel/decor.md).
+Chaque appui met la vidéo en pause sur une détection et sélectionne le masque. Après le dernier, le parcours
+reprend au début. Le bouton reste caché si aucun masque ne correspond. Un visage qui apparaît brièvement
+peut être reconnaissable. Le parcours ne retire rien et ne remplace pas la vérification de toute la vidéo.
 
 ```bash
 node test/test-garder-seul.mjs
+node test/stabilite.mjs
 ```
 
-Touche un visage de la vidéo de test, appuie sur « Garder seul », et vérifie que seuls les autres masques de l'image
+Le test vérifie l’aperçu temporaire et le parcours des masques proposés. Il touche aussi un visage de la vidéo
+de test, appuie sur « Garder seul » et vérifie que seuls les autres masques de l'image
 affichée sont retirés : ni un masque qui n'apparaît que plus tard, ni un second masque qui passe sur le même visage
 à un moment de la vidéo, ni un masque remis à la main.
+
+Le second test vérifie les bords, les recouvrements, le format portrait, les corrections
+et le saut au pic. Voir aussi les [essais de mouvement de caméra](entrainement/banc-reel/stabilite.md)
+et la [compensation des marges sur 65 vidéos réelles](entrainement/banc-reel/compensation.md).
+
+Le classement donne un bonus aux masques issus d’une seule analyse et à certains suivis courts selon le score
+du détecteur et la proportion de détections faibles. Ces règles viennent d’un arbre de décision entraîné
+hors ligne sur les 36 extraits de nuit. Aucune nouvelle analyse d’image sur le téléphone. Pour reproduire
+l’expérience avec NumPy, scikit-learn et les résultats de `eval-reel.mjs` des deux banques, lancer
+`python entrainement/priorites.py <dossier des banques>`. Le test de nuit sépare les extraits en deux
+groupes et inverse leurs rôles pour l’apprentissage et la validation. Les annotations de jour sont provisoires.
+Une piste loin des annotations n’est pas nécessairement un faux positif. Seules cinq images par extrait sont évaluées.
 
 ### Aucune date dans le fichier, même long
 

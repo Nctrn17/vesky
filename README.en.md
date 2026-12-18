@@ -14,9 +14,23 @@ can be undone by AI. A solid box cannot: there is no image left underneath.
 
 ## What it does
 
+In video review, taller bars show where masks cover more of the frame. “Pic” jumps
+to the highest estimated coverage. Overlapping masks count once. Brief inward
+movements of mask edges are smoothed by adding up to four pixels per edge, while
+keeping all previously covered pixels. This only affects automatic video masks.
+
+In the video editor, “À vérifier” lets you inspect up to five masks ranked by width, duration
+and detection scores. The yellow line above the timeline shows the selected track’s duration.
+Check the entire interval before removing a mask because a track can switch between people.
+When “Même zone” appears above the timeline, tap it to review a nearby detection before or after a gap.
+The arrow shows the direction. Vesky accounts for estimated camera movement. The other detection may
+show a different person. Jumping changes no masks and keeps edits to separate tracks independent.
+Each press pauses the video and selects a mask without removing it. Brief appearances can still identify
+someone. Check the full video before sharing.
+
 1. You pick a video or a photo.
-2. The video is analysed 30 times per second, and a solid box is placed on every face: black, grey matched to the background (photos only), or an emoji on a black box. It stays on every frame.
-3. You check: add a mask where a face was missed, remove one placed by mistake. If only one face matters, "Garder seul" (keep only this one) removes at once, for their whole duration, the other masks visible on the frame on screen; masks that only show up later in the video, or that pass over the face you keep, stay in place.
+2. Vesky places an opaque mask over each detected face. For video, tap the style square once to switch from black to “Fondu”. This style paints the masks black before colouring them with tones from the surrounding scene. Photos offer a background-matched grey. Emojis always sit on an opaque black mask. See the [rendering tests in French](entrainement/banc-reel/rendu.md).
+3. Check for missed faces and add masks. In a video, tap an automatic mask and hold “Voir (tenir)” to look underneath on the paused frame. Release to cover it again. Check its full duration before removing it with ×. “Garder seul” (keep only this one) removes the other masks visible on this frame for their entire duration, with exceptions including masks that cross the selected face. Masks absent from this frame stay in place.
 4. The file is fully re-encoded: the location, date and phone model stored in the original file are gone.
 
 ## What it does not do
@@ -50,7 +64,9 @@ You don't have to take our word for it. Each point below can be checked without 
 - Face detection: two models (`models/README.md`). YuNet_n, retrained to see better at night, finds the tiniest faces on the full image (every other frame of a video); CenterFace finds the others
   on a reduced image and puts far fewer masks where there is no face. Both are run by ONNX Runtime Web (`detector.js`, `detect-worker.js`),
   on several cores in parallel. Very dark frames are analysed twice, as is and brightened, and the results are merged.
-- Tracking: one box per face from frame to frame, enlarged by 30%, extended a few frames before and after.
+- Tracking enlarges each box by 30%. For brief, low-confidence tracks, Vesky can shorten the extra time before or after a detection. Coverage between detections is unchanged. See the [adaptive hold tests in French](entrainement/banc-reel/maintien.md).
+- In videos, corners can gradually round off for a stable, isolated face when both detectors agree. Manual masks, photos and overlapping masks keep their rectangular shape. See the [mask shape tests in French](entrainement/banc-reel/formes.md).
+- Review suggestions account for size, duration, confidence and whether YuNet also detected a face found by CenterFace. Ranking never removes a mask. See the [YuNet tests in French](entrainement/banc-reel/yunet.md).
 - Fast export: the original file is decoded frame by frame, each frame is masked then re-encoded
   by the phone's encoder (WebCodecs, through Mediabunny). Faster than real time.
 - Fallback export, when the browser cannot do the fast one: the masked image is recorded while it plays

@@ -176,6 +176,10 @@ button { font: inherit; color: inherit; }
 }
 /* Au-dessus de la vidéo, jamais posé dessus : il cacherait des visages en haut de l'image. */
 .banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   flex: none;
   margin: 0;
   padding: 10px 12px;
@@ -185,6 +189,19 @@ button { font: inherit; color: inherit; }
   font-size: 14px;
   line-height: 1.3;
   pointer-events: none;
+}
+#brief {
+  pointer-events: auto;
+  cursor: pointer;
+  flex: none;
+  width: 10em;
+  background: var(--ink);
+  color: var(--yellow);
+  border: 0;
+  min-height: 44px;
+  padding: 6px 10px;
+  font-size: 13px;
+  font-weight: 700;
 }
 .link.small {
   position: absolute;
@@ -214,6 +231,8 @@ button { font: inherit; color: inherit; }
   justify-content: center;
 }
 .maskBar button.sep { border-left: 2px solid var(--ink); }
+#mPeek { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.maskBar button:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 .maskBar button.word { width: auto; padding: 0 12px; font: 500 12px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.02em; white-space: nowrap; }
 .maskBar button:active { background: rgba(11, 11, 10, 0.12); }
 
@@ -223,11 +242,35 @@ button { font: inherit; color: inherit; }
   flex-direction: column;
   gap: 14px;
 }
-.timeline { display: flex; gap: 6px; align-items: stretch; height: 36px; }
+.timeline {
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr) 38px;
+  gap: 3px 6px;
+  align-items: stretch;
+}
+.density {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font: 500 12px/1.2 var(--mono);
+}
+.density strong { color: var(--yellow); }
+#densityPeak, #sameZone {
+  background: transparent;
+  border: 0;
+  padding: 6px 0 6px 8px;
+  min-height: 32px;
+  color: var(--yellow);
+  cursor: pointer;
+}
+#sameZone { padding-left: 0; padding-right: 6px; text-decoration: underline; }
+#densityPeak:disabled { visibility: hidden; }
+.timeline :focus-visible, .track:focus-within { outline: 2px solid var(--yellow); outline-offset: 1px; }
 .step {
   all: unset;
   cursor: pointer;
-  width: 36px;
+  min-height: 38px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -265,6 +308,16 @@ button { font: inherit; color: inherit; }
 .ctl .sq { width: 18px; height: 18px; background: var(--paper); }
 .ctl.on .sq { background: var(--ink); }
 .ctl .sq.decor { background: linear-gradient(135deg, #8a8a8a 50%, #3c3c3c 50%); }
+.ctl .toneIcon { font: 700 11px/1 var(--mono); }
+.ctl .toneIcon::before {
+  content: "";
+  display: block;
+  width: 25px;
+  height: 16px;
+  margin: 0 auto 4px;
+  border-radius: 5px;
+  background: linear-gradient(125deg, #eee5ce, #aa8f7c 42%, #617782 78%, #363b45);
+}
 .go {
   all: unset;
   cursor: pointer;
@@ -330,12 +383,32 @@ button { font: inherit; color: inherit; }
   .middle:not(#s-home .middle) { align-items: flex-start; }
   .banner { font-size: 15px; padding: 10px 24px; }
   .deck { flex-direction: row; align-items: center; gap: 10px; padding: 16px 24px 20px; }
-  .timeline { flex: 2; min-width: 240px; height: 52px; order: 1; }
+  .timeline { flex: 2; min-width: 250px; order: 1; }
   .row { order: 2; }
   .ctl { width: 52px; height: 52px; }
   .go { flex: none; height: 52px; padding: 0 32px; }
   #audioNote { order: 3; flex: 1; min-width: 0; }
   #play { order: 0; }
+}
+@media (max-width: 380px) {
+  .deck { padding-inline: 10px; gap: 8px; }
+  .ctl { width: 44px; height: 46px; }
+  .go { height: 46px; font-size: 17px; }
+}
+@media (max-height: 520px) and (min-width: 580px) {
+  .banner { padding: 3px 12px; font-size: 13px; }
+  #brief { min-height: 36px; }
+  .deck {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 0 12px;
+    padding: 4px 12px calc(7px + env(safe-area-inset-bottom));
+  }
+  .timeline { grid-column: 1; grid-row: 1 / 3; order: 0; }
+  .row { grid-column: 2; grid-row: 1; }
+  #audioNote { grid-column: 2; grid-row: 2; max-width: 270px; font-size: 10px; }
+  .ctl { width: 40px; height: 40px; }
+  .go { height: 40px; font-size: 16px; padding: 0 12px; }
 }
 .maskBar button.on { background: rgba(11, 11, 10, 0.18); }
 

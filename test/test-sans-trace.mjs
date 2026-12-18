@@ -46,8 +46,14 @@ async function traiter(file, raw) {
   await run(`const b = await (await fetch('test/${file}')).blob(); const dt = new DataTransfer(); dt.items.add(new File([b], '${file}', { type: 'video/webm' }));
     const inp = document.getElementById('file'); inp.files = dt.files; inp.dispatchEvent(new Event('change'));`);
   await run(`while (document.getElementById('s-review').hidden) await new Promise(r => setTimeout(r, 100));`);
-  if (raw) await run(`const S = window.vesky.S; S.raw = ${JSON.stringify(raw)}; window.vesky.retrack({});`);
-  const used = await run(`return window.vesky.S.raw;`);
+  // Les propriétés des tableaux (passes YuNet, voisins) disparaissent en JSON.
+  // Rejouer les détections avant tri pour reconstruire les mêmes protections.
+  if (raw) await run(`window.vesky.S.found = ${JSON.stringify(raw)}; window.vesky.rejudge({});`);
+  const used = await run(`return window.vesky.S.found;`);
+  if (process.env.FONDU) {
+    const style = await run(`document.getElementById('styleBtn').click(); return window.vesky.S.style;`);
+    if (style !== 'fondu') throw Error('Style vidéo inattendu');
+  }
   await run(`document.getElementById('export').click(); while (document.getElementById('s-done').hidden && document.getElementById('fatal').hidden) await new Promise(r => setTimeout(r, 200));`);
   const res = await run(`const S = window.vesky.S; const buf = await S.resultFile.arrayBuffer();
     const h = [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].map(x => x.toString(16).padStart(2, '0')).join('');

@@ -44,10 +44,13 @@ const RULE = { min: MIN_SCORE, small: SMALL_SCORE };
 const YUNET_EVERY = 2;
 const GROW = 1.3;             // chaque case est agrandie de 30 % autour du visage
 const ANALYSIS_FPS = 30;      // images regardées par seconde de vidéo
-const HOLD_FRAMES = 4;        // chaque masque commence 4 images avant et finit 4 images après le visage
+const HOLD_FRAMES = 4;        // prolongement maximal de chaque côté, avant l'union des images voisines
 const KEEP_SCORE = 0.15;      // un visage déjà suivi reste suivi même quand il devient très incertain
 // Réglages du suivi d'un visage d'une image à l'autre.
 const TRACK = {
+  roundPadding: .06, // marge autour des détections avant arrondi, 0 garde les rectangles
+  camera: true,     // compenser la translation commune lors du calcul de la marge
+  stabilize: true,  // lisser les petits retraits des bords après le suivi
   gap: 20,          // un visage perdu moins de 20 images reste masqué pendant le trou
   match: 1.6,       // distance maximale entre deux images, en largeurs de visage
   lowMatch: 0.6,    // même chose pour une détection très incertaine
@@ -56,6 +59,7 @@ const TRACK = {
   // visibles sur 1 012 n'étaient couverts que par hasard, par un pavé posé à côté.
   lowGrow: 1.5,
   hold: HOLD_FRAMES,  // images de masque ajoutées avant et après un visage
+  adaptiveHold: true,
   unionMax: 4,      // une case couvrant 3 positions successives est gardée si elle ne dépasse pas 4 fois la plus grande
   minReach: 0.02,   // distance minimale tolérée (part du petit côté de l'image), pour les très petits visages
   // Essayé le 12/10/2026 et écarté : réunir en une seule case les cases d'une même image qui se recouvrent (une case par
@@ -69,7 +73,7 @@ const DET_SIDE = 1280;        // avec l'option « aller plus vite »
 const MAX_SIDE = 1920;        // plus grand côté de la vidéo produite
 const MAX_SIDE_PHOTO = 4096;
 
-const VERSION = '2026-11-21.1';   // affichée en bas de page, pour savoir quelle version tourne sur un téléphone
+const VERSION = '2026-12-17.3';   // affichée en bas de page, pour savoir quelle version tourne sur un téléphone
 const DEBUG = location.hostname === 'localhost' || new URLSearchParams(location.search).has('debug');
 
 const hasRVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
@@ -114,6 +118,7 @@ const S = {
   seekFallbacks: 0, // images reprises une par une après la lecture en continu
   detectMs: 0, detectCount: 0,
   raw: [],          // détections brutes, image par image
+  reviewMoves: null,
 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -137,7 +142,11 @@ function judge(boxes) {
     d.sure = d.s >= RULE.small;
     d.weak = d.sure && d.s < RULE.min;   // petit visage peu sûr : à confirmer (buildTracks)
   }
-  return center.concat(small);
+  const kept = center.concat(small);
+  // Les grands cadres YuNet écartés du suivi peuvent signaler un visage
+  // voisin. Ils servent seulement à conserver la marge temporelle initiale.
+  kept.guards = boxes.filter(b => !b.cf && b.s >= MIN_SCORE);
+  return kept;
 }
 
 /* ---------- Écrans ---------- */
@@ -757,10 +766,12 @@ async function scanByPlayback(job, total, submit, keepForPreview, failed) {
 // pixels et l'encodage de la vidéo produite floute le bord du carré noir. 2 pixels de chaque côté ne suffisaient pas
 // (test5, vidéo de nuit : bord du petit visage visible) ; 4 à 720 pixels de petit côté, 6 à 1080.
 function grow(b) {
-  const edge = Math.max(4, Math.min(S.W, S.H) / 90);
+  const edge = maskEdge();
   const w = b.w * GROW + edge, h = b.h * GROW + edge;
   return { x: b.x + b.w / 2 - w / 2, y: b.y + b.h / 2 - h / 2, w, h };
 }
+
+const maskEdge = () => Math.max(4, Math.min(S.W, S.H) / 90);
 
 function union(a, b) {
   if (!a) return b;
@@ -784,7 +795,209 @@ function linkPasses(results) {
   }
 }
 
-function buildTracks(results) {
+// Combler un retrait d'un bord pendant une ou deux images. On travaille sur
+// les pixels peints et on garde la géométrie d'origine pour les associations,
+// « Garder seul » et les calculs des voisins. Aucune correction en cascade.
+function stabilizeEdges(run) {
+  if (run.length < 3) return;
+  for (let i = 1; i < run.length - 1; i++) {
+    const r = run[i];
+    const left = Math.floor(r.x), top = Math.floor(r.y);
+    const right = left + Math.ceil(r.w), bottom = top + Math.ceil(r.h);
+    const limit = Math.min(4, Math.max(1, Math.floor(Math.min(r.w, r.h) * .04)));
+    let l = left, t = top, b = bottom, x = right;
+    for (let j = Math.max(0, i - 2); j < i; j++) {
+      for (let k = i + 1; k <= Math.min(j + 3, run.length - 1); k++) {
+        const a = run[j], c = run[k];
+        const ax = Math.floor(a.x), ay = Math.floor(a.y);
+        const cx = Math.floor(c.x), cy = Math.floor(c.y);
+        l = Math.min(l, Math.max(ax, cx));
+        t = Math.min(t, Math.max(ay, cy));
+        x = Math.max(x, Math.min(ax + Math.ceil(a.w), cx + Math.ceil(c.w)));
+        b = Math.max(b, Math.min(ay + Math.ceil(a.h), cy + Math.ceil(c.h)));
+      }
+    }
+    if (l === left && t === top && x === right && b === bottom) continue;
+    l = Math.max(left - limit, l);
+    t = Math.max(top - limit, t);
+    r.stable = { x: l, y: t, w: Math.min(right + limit, x) - l, h: Math.min(bottom + limit, b) - t };
+  }
+}
+
+// Translation commune des détections fiables. Pas de nouvelle lecture vidéo.
+// Une foule qui avance ensemble peut aussi produire ce signal.
+function cameraMotion(tracks, n) {
+  const votes = Array.from({ length: n }, () => []);
+  for (const t of tracks) {
+    let prev, last;
+    for (const [j, d] of t.dets) {
+      if (last === j - 1 && prev !== d && prev.sure && d.sure && !prev.weak && !d.weak &&
+          Math.abs(d.w - prev.w) <= prev.w * .25) {
+        votes[j].push({ x: d.x + d.w/2 - prev.x - prev.w/2, y: d.y + d.h/2 - prev.y - prev.h/2, at: d.x + d.w/2 });
+      }
+      prev = d;
+      last = j;
+    }
+  }
+  const short = Math.min(S.W, S.H);
+  return votes.map(group => {
+    if (group.length < 3) return null;
+    const mid = group.length >> 1;
+    const x = group.sort((a,b) => a.x - b.x)[mid].x;
+    const y = group.sort((a,b) => a.y - b.y)[mid].y;
+    const length = Math.hypot(x, y);
+    if (length < short * .003) return null;
+    const tol = Math.max(short * .004, length * .45);
+    let left = Infinity, right = -Infinity, count = 0;
+    for (const p of group) {
+      if (Math.hypot(p.x - x, p.y - y) > tol) continue;
+      left = Math.min(left, p.at);
+      right = Math.max(right, p.at);
+      count++;
+    }
+    return count >= Math.max(3, group.length * .5) && right - left > S.W * .2 ? { x, y, tol } : null;
+  });
+}
+
+function cameraNeighbor(d, other, move, sign) {
+  if (!move || !other.sure || other.weak || other === d) return other;
+  const dx = sign * move.x, dy = sign * move.y;
+  if (Math.hypot(other.x + other.w/2 - d.x - d.w/2 - dx,
+                 other.y + other.h/2 - d.y - d.h/2 - dy) > move.tol) return other;
+  return { x: other.x - dx, y: other.y - dy, w: other.w, h: other.h };
+}
+
+// La marge proportionnelle suit la caméra. Conserver les trois positions brutes
+// avec la marge fixe, et la totalité de la marge du visage de l'image courante.
+function cameraPadding(box, near, before, after) {
+  const original = grow(box);
+  const [a, d, b] = near;
+  if (!before || !after || !b || !d.sure || d.s < MIN_SCORE) return original;
+  const prev = cameraNeighbor(d, a, before, -1);
+  const next = cameraNeighbor(d, b, after, 1);
+  if (prev === a && next === b) return original;
+  const edge = maskEdge();
+  const safe = { x: box.x - edge/2, y: box.y - edge/2, w: box.w + edge, h: box.h + edge };
+  const aligned = union(safe, grow(union(union(prev, d), next)));
+  const x = Math.max(original.x, aligned.x), y = Math.max(original.y, aligned.y);
+  const right = Math.min(original.x + original.w, aligned.x + aligned.w);
+  const bottom = Math.min(original.y + original.h, aligned.y + aligned.h);
+  // Garder les précautions de « Garder seul » sur la géométrie non compensée.
+  return { x, y, w: right - x, h: bottom - y, original };
+}
+
+// Ne raccourcir que les extrémités d'une très courte piste CenterFace.
+// Les petits visages de YuNet ne sont souvent analysés qu'une image sur deux.
+// Mesurer la durée réelle, y compris les trous et les images répétées.
+function trackHold(track, span) {
+  if (!TRACK.adaptiveHold || span > 5) return TRACK.hold;
+  let peak = 0;
+  for (const d of track.dets.values()) {
+    if (!d.cf || !(d.s < .5)) return TRACK.hold;
+    peak = Math.max(peak, d.s);
+  }
+  return Math.min(TRACK.hold, peak >= .4 ? 3 : span <= 2 ? 1 : 2);
+}
+
+// Décider séparément de chaque côté. Inspecter les images que la piste
+// quitterait, plus une image de part et d'autre pour l'alternance de YuNet.
+function guardedHold(rows, index, step, d, hold) {
+  if (hold === TRACK.hold) return hold;
+  for (let k = hold + 1; k <= TRACK.hold + 2; k++) {
+    const guards = rows[index + step * k]?.guards;
+    if (!guards) continue;
+    for (const b of guards) {
+      if (Math.abs(b.x + b.w/2 - d.x - d.w/2) < .75 * (b.w + d.w) + 8 &&
+          Math.abs(b.y + b.h/2 - d.y - d.h/2) < .75 * (b.h + d.h) + 8) return TRACK.hold;
+    }
+  }
+  return hold;
+}
+
+// Rayon maximal d'un coin tangent au cadre protégé. Avec deux distances
+// positives u et v aux bords, (R-u)² + (R-v)² = R² donne la limite.
+// Ordre de Canvas roundRect : haut gauche, haut droit, bas droit, bas gauche.
+function maskCorners(b, j, rows, pad, boxes) {
+  const d = b.track.dets.get(j), r = b.stable || b;
+  if (!d?.cf || d.s < .8 || d.h > 1.5 * d.w || r.w < 48 || r.h < r.w * .85 || r.h > r.w * 1.85) return;
+  const prev = b.track.dets.get(j - 1), next = b.track.dets.get(j + 1);
+  if (!prev?.cf || !next?.cf || prev.s < .35 || next.s < .35) return;
+  if (Math.abs(prev.x - d.x) + Math.abs(prev.y - d.y) > .15 * d.w ||
+      Math.abs(next.x - d.x) + Math.abs(next.y - d.y) > .15 * d.w) return;
+  const x = Math.floor(r.x), y = Math.floor(r.y);
+  const w = Math.ceil(r.w) + 1, h = Math.ceil(r.h) + 1;
+  if (x <= 0 || y <= 0 || x + w >= S.W || y + h >= S.H) return;
+  // Ne rien enlever à la jonction de deux masques, même si l'un est retiré ensuite.
+  for (const other of boxes) {
+    if (other === b) continue;
+    const o = other.stable || other;
+    if (o.x < r.x + r.w && o.y < r.y + r.h && o.x + o.w > r.x && o.y + o.h > r.y) return;
+  }
+  const start = Math.max(0, j - 2), end = Math.min(rows.length - 1, j + 2);
+  // Deux confirmations YuNet distinctes, sans compter deux fois une image recopiée.
+  let seen, votes = 0;
+  for (let i = start; i <= end; i++) {
+    const row = rows[i];
+    if (row === seen || !row.guards) continue;
+    seen = row;
+    if (row.guards.some(p => p.s >= .55 && Math.abs(p.x - d.x) + Math.abs(p.y - d.y) +
+        Math.abs(p.x + p.w - d.x - d.w) + Math.abs(p.y + p.h - d.y - d.h) < .42 * d.w)) votes++;
+  }
+  if (votes < 2) return;
+  const max = Math.min(w, h) * .30;
+  const radii = [max, max, max, max];
+  function protect(p) {
+    const m = 3 + pad * Math.min(p.w, p.h);
+    const l = p.x - m - x, t = p.y - m - y;
+    const right = x + w - p.x - p.w - m, bottom = y + h - p.y - p.h - m;
+    if (l >= w || right >= w || t >= h || bottom >= h) return;
+    for (let k = 0; k < 4; k++) {
+      const u = Math.max(0, k === 0 || k === 3 ? l : right);
+      const v = Math.max(0, k < 2 ? t : bottom);
+      if (u < radii[k] && v < radii[k]) radii[k] = Math.min(radii[k], u + v + Math.sqrt(2 * u * v));
+    }
+  }
+  for (let i = start; i <= end; i++) {
+    for (const p of rows[i]) protect(p);
+    if (rows[i].guards) for (const p of rows[i].guards) protect(p);
+  }
+  return radii.map(Math.floor);
+}
+
+// Limiter les variations des rayons dans les deux sens, sans jamais
+// augmenter le rayon autorisé sur une image. Une interruption remet à zéro.
+function shapeMasks(frames, rows, pad) {
+  const last = new Map();
+  for (let j = 0; j < frames.length; j++) {
+    for (const b of frames[j]) {
+      const corners = maskCorners(b, j, rows, pad, frames[j]);
+      if (!corners) continue;
+      const prev = last.get(b.track);
+      const step = Math.max(2, Math.floor(b.w * .04));
+      for (let k = 0; k < 4; k++) {
+        const prior = prev?.j === j - 1 ? prev.corners[k] : 0;
+        corners[k] = Math.min(corners[k], prior + step);
+      }
+      last.set(b.track, { j, corners });
+      b.corners = corners;
+    }
+  }
+  last.clear();
+  for (let j = frames.length - 1; j >= 0; j--) {
+    for (const b of frames[j]) {
+      if (!b.corners) continue;
+      const next = last.get(b.track);
+      const step = Math.max(2, Math.floor(b.w * .04));
+      for (let k = 0; k < 4; k++) {
+        const following = next?.j === j + 1 ? next.corners[k] : 0;
+        b.corners[k] = Math.min(b.corners[k], following + step);
+      }
+      last.set(b.track, { j, corners: b.corners });
+    }
+  }
+}
+
+function buildTracks(results, translations) {
   const N = results.length;
   const tracks = [];
   let active = [];
@@ -796,18 +1009,23 @@ function buildTracks(results) {
     const dets = results[i];
     const pairs = [];
     for (const d of dets) {
+      const sure = isSure(d);
+      const limit = sure ? TRACK.match : TRACK.lowMatch;
       for (const t of active) {
         const l = t.last;
-        if (Math.max(l.w / d.w, d.w / l.w) > 2.5) continue;
+        if (l.w / d.w > 2.5 || d.w / l.w > 2.5) continue;
+        // Une détection incertaine ne prolonge qu'un suivi récent, à une taille proche de la dernière taille sûre.
+        if (!sure && (d.w > TRACK.lowGrow * t.sureW || i - t.sureIdx > TRACK.gap)) continue;
         // Plus le visage a été perdu longtemps, plus on le cherche loin (3 fois plus loin au maximum).
         const reach = Math.max((l.w + d.w) / 2, floor) * Math.min(3, 1 + 0.4 * (i - t.lastIdx - 1));
-        const dist = Math.hypot(l.x + l.w / 2 - d.x - d.w / 2, l.y + l.h / 2 - d.y - d.h / 2) / reach;
-        // Une détection très incertaine ne prolonge un masque que de près, et si le visage a été vu nettement il y a peu.
-        const sure = isSure(d);
-        // Une détection incertaine ne prolonge un masque qu'à une taille proche de celle où le visage a été vu nettement :
-        // sinon, de proche en proche, un petit visage pouvait finir en pavé noir couvrant la moitié de l'image.
-        if (!sure && d.w > TRACK.lowGrow * t.sureW) continue;
-        if (dist < (sure ? TRACK.match : TRACK.lowMatch) && (sure || i - t.sureIdx <= TRACK.gap)) pairs.push({ d, t, dist });
+        // En foule, la plupart des paires sont déjà trop éloignées sur un seul axe.
+        // Garder le calcul exact pour les candidates afin de préserver l'ordre des associations.
+        const dx = l.x + l.w / 2 - d.x - d.w / 2;
+        if (Math.abs(dx) > reach * limit) continue;
+        const dy = l.y + l.h / 2 - d.y - d.h / 2;
+        if (Math.abs(dy) > reach * limit) continue;
+        const dist = Math.hypot(dx, dy) / reach;
+        if (dist < limit) pairs.push({ d, t, dist });
       }
     }
     pairs.sort((x, y) => x.dist - y.dist);
@@ -841,9 +1059,16 @@ function buildTracks(results) {
   // 2. Pour chaque visage : on bouche les trous, on déborde de quelques images avant et après,
   //    et la case de chaque image couvre aussi la position de l'image d'avant et d'après.
   const frames = Array.from({ length: N }, () => []);
+  const moves = TRACK.camera && (translations || cameraMotion(tracks, N));
+  S.reviewMoves = moves;
   for (const t of tracks) {
     const idx = [...t.dets.keys()];
     const first = idx[0], last = idx[idx.length - 1];
+    const hold = trackHold(t, last - first + 1);
+    t.leading = guardedHold(results, first, -1, t.dets.get(first), hold);
+    t.trailing = guardedHold(results, last, 1, t.dets.get(last), hold);
+    // Garder les mêmes voisins pour le calcul des unions et le lissage.
+    // Seule la durée d'affichage change, sans décaler un bord par arrondi.
     const a = Math.max(0, first - TRACK.hold), b = Math.min(N - 1, last + TRACK.hold);
     const path = [];
     let k = 0;
@@ -855,18 +1080,34 @@ function buildTracks(results) {
         path.push(idx[k] === j ? t.dets.get(j) : lerp(t.dets.get(idx[k]), t.dets.get(idx[k + 1]), (j - idx[k]) / (idx[k + 1] - idx[k])));
       }
     }
+    const run = [];
     for (let j = Math.max(0, a - 1); j <= Math.min(N - 1, b + 1); j++) {
+      const visible = j >= first - t.leading - 1 && j <= last + t.trailing + 1;
       const near = [path[j - a - 1], path[j - a], path[j - a + 1]].filter(Boolean);
       const box = near.reduce(union);
       const biggest = Math.max(...near.map((r) => r.w * r.h));
       // Si le visage a sauté loin d'une image à l'autre (caméra qui tourne vite), une seule case
       // couvrirait tout l'écran : on garde alors les positions séparées.
-      if (box.w * box.h <= TRACK.unionMax * biggest) frames[j].push({ ...grow(box), track: t });
-      else for (const r of near) frames[j].push({ ...grow(r), track: t });
+      if (box.w * box.h <= TRACK.unionMax * biggest) {
+        const painted = moves && moves[j] && moves[j + 1] && t.dets.has(j)
+          ? cameraPadding(box, near, moves[j], moves[j + 1]) : grow(box);
+        const rect = { ...painted, track: t };
+        if (visible) frames[j].push(rect);
+        if (TRACK.stabilize) run.push(rect);
+      } else {
+        stabilizeEdges(run);
+        run.length = 0;
+        if (visible) for (const r of near) frames[j].push({ ...grow(r), track: t });
+      }
     }
+    stabilizeEdges(run);
   }
+  if (TRACK.roundPadding && N > 1 && typeof CanvasRenderingContext2D !== 'undefined' &&
+      CanvasRenderingContext2D.prototype.roundRect) shapeMasks(frames, results, TRACK.roundPadding);
   S.tracks = tracks;
   S.frames = frames;
+  timelineDirty = true;
+  briefList = null;
 }
 
 /* ---------- Dessin des masques ---------- */
@@ -882,6 +1123,7 @@ function manualRect(m) {
 const isOff = (tr, j) => { let off = false; for (const e of tr.off) if (e.from <= j) off = e.off; return off; };
 const isRemoved = (tr) => tr.off.some((e) => e.off);
 function toggleTrack(tr, j) {
+  timelineDirty = true;
   const last = tr.off[tr.off.length - 1];
   if (last && last.at === j) { tr.off.pop(); return; }
   const off = !isOff(tr, j);
@@ -902,7 +1144,7 @@ function stackedWith(tr) {
   const set = new Set([tr]);
   for (const boxes of S.frames) {
     const mine = boxes.filter((b) => b.track === tr);
-    if (mine.length) for (const b of boxes) if (!set.has(b.track) && mine.some((m) => stacked(m, b))) set.add(b.track);
+    if (mine.length) for (const b of boxes) if (!set.has(b.track) && mine.some((m) => stacked(m.original || m, b.original || b))) set.add(b.track);
   }
   stackedCache.set(tr, set);
   return set;
@@ -962,19 +1204,83 @@ function decorGreys(ctx, rects, keys) {
   });
 }
 
-function paint(ctx, t, edit) {
+function roundedPath(ctx, r, corners) {
+  if (!corners || !ctx.roundRect) return false;
+  ctx.beginPath();
+  ctx.roundRect(Math.floor(r.x), Math.floor(r.y), Math.ceil(r.w) + 1, Math.ceil(r.h) + 1, corners);
+  return true;
+}
+
+// La copie réduite ne reçoit que l'image déjà occultée. Un motif commun à toute
+// la scène évite les coutures entre masques et les variations de teinte par piste.
+const tones = [];
+function sceneTone(ctx, rects, visible) {
+  const scale = 80 / Math.max(S.W, S.H);
+  const w = Math.max(1, Math.round(S.W * scale)), h = Math.max(1, Math.round(S.H * scale));
+  function level(i, width, height) {
+    const c = tones[i] ??= document.createElement('canvas').getContext('2d');
+    if (c.canvas.width !== width || c.canvas.height !== height) {
+      c.canvas.width = width;
+      c.canvas.height = height;
+    }
+    c.globalCompositeOperation = 'source-over';
+    c.clearRect(0, 0, width, height);
+    c.imageSmoothingQuality = 'medium';
+    return c;
+  }
+  const small = level(0, w, h);
+  small.drawImage(ctx.canvas, 0, 0, w, h);
+  // Enlever les cellules des masques, puis combler les trous avec des copies
+  // de plus en plus petites du décor, en conservant les tons proches en priorité.
+  const kx = w / S.W, ky = h / S.H;
+  for (const r of rects) {
+    const x = Math.floor(r.x * kx), y = Math.floor(r.y * ky);
+    small.clearRect(x, y, Math.ceil((r.x + r.w + 1) * kx) - x, Math.ceil((r.y + r.h + 1) * ky) - y);
+  }
+  for (let i = 1; i <= 4; i++) {
+    const next = level(i, Math.ceil(w / 2**i), Math.ceil(h / 2**i));
+    next.drawImage(tones[i - 1].canvas, 0, 0, next.canvas.width, next.canvas.height);
+  }
+  for (let i = 4; i >= 0; i--) {
+    const c = tones[i];
+    c.globalCompositeOperation = 'destination-over';
+    if (i < 4) c.drawImage(tones[i + 1].canvas, 0, 0, c.canvas.width, c.canvas.height);
+    // Renforcer l'opacité des tons disponibles. Les zones vides gardent le noir de fond.
+    c.drawImage(c.canvas, 0, 0);
+    c.drawImage(c.canvas, 0, 0);
+  }
+  ctx.save();
+  ctx.beginPath();
+  rects.forEach((r, i) => {
+    const corners = visible[i]?.corners;
+    const x = Math.floor(r.x), y = Math.floor(r.y), rw = Math.ceil(r.w)+1, rh = Math.ceil(r.h)+1;
+    if (corners && ctx.roundRect) ctx.roundRect(x, y, rw, rh, corners);
+    else ctx.rect(x, y, rw, rh);
+  });
+  ctx.clip();
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(small.canvas, 0, 0, S.W, S.H);
+  ctx.restore();
+}
+
+function paint(ctx, t, edit, peek = null) {
   const j = frameIndex(t);
   const auto = S.frames[j] || [];
-  const rects = [...auto.filter((b) => !isOff(b.track, j)), ...manualAt(t).map(manualRect)];
+  const manual = manualAt(t);
+  const visible = auto.filter((b) => !isOff(b.track, j) && !(edit && b.track === peek));
+  const rects = visible.map((r) => r.stable || r);
+  for (const m of manual) rects.push(manualRect(m));
 
   // D'abord les cases pleines : c'est elles qui protègent.
-  const keys = [...auto.filter((b) => !isOff(b.track, j)).map((b) => b.track), ...manualAt(t)];
-  const greys = S.style === 'decor' && rects.length ? decorGreys(ctx, rects, keys) : null;
+  const greys = S.style === 'decor' && rects.length ? decorGreys(ctx, rects, [...visible.map((b) => b.track), ...manual]) : null;
+  const tone = S.style === 'fondu' && rects.length && !peek;
   ctx.fillStyle = '#000';
   rects.forEach((r, k) => {
     if (greys) ctx.fillStyle = greys[k];
-    ctx.fillRect(Math.floor(r.x), Math.floor(r.y), Math.ceil(r.w) + 1, Math.ceil(r.h) + 1);
+    if (roundedPath(ctx, r, visible[k]?.corners)) ctx.fill();
+    else ctx.fillRect(Math.floor(r.x), Math.floor(r.y), Math.ceil(r.w) + 1, Math.ceil(r.h) + 1);
   });
+  if (tone) sceneTone(ctx, rects, visible);
 
   // L'émoji est seulement posé par-dessus la case, il ne la remplace jamais.
   if (S.style === 'emoji') {
@@ -991,22 +1297,23 @@ function paint(ctx, t, edit) {
   // Repères visibles seulement pendant la vérification, jamais dans le fichier produit.
   const lw = Math.max(3, Math.min(S.W, S.H) / 180);
   ctx.lineWidth = lw;
-  const frame = (r, color, solid) => {
+  const frame = (r, color, solid, corners) => {
     ctx.strokeStyle = color;
     ctx.setLineDash(solid ? [] : [lw * 3, lw * 2]);
-    ctx.strokeRect(r.x, r.y, r.w, r.h);
+    if (roundedPath(ctx, r, corners)) ctx.stroke();
+    else ctx.strokeRect(r.x, r.y, r.w, r.h);
   };
   for (const b of auto) {
     const selected = S.sel && S.sel.track === b.track;
-    if (isOff(b.track, j)) frame(b, '#ff6b5e', selected);
-    else if (selected) frame(b, '#e9ff45', true);
+    if (isOff(b.track, j)) frame(b.stable || b, '#ff6b5e', selected, b.corners);
+    else if (selected) frame(b.stable || b, '#e9ff45', true, b.corners);
     else if (S.style === 'decor') {   // une case grise se fond dans l'image : un fin contour montre qu'elle est là
       ctx.lineWidth = lw * 0.6;
-      frame(b, 'rgba(233, 255, 69, 0.8)', true);
+      frame(b.stable || b, 'rgba(233, 255, 69, 0.8)', true, b.corners);
       ctx.lineWidth = lw;
     }
   }
-  for (const m of manualAt(t)) frame(manualRect(m), '#e9ff45', S.sel && S.sel.manual === m);
+  for (const m of manual) frame(manualRect(m), '#e9ff45', S.sel && S.sel.manual === m);
   ctx.setLineDash([]);
 }
 
@@ -1014,16 +1321,25 @@ function paint(ctx, t, edit) {
 
 let seekBusy = false, seekNext = null;
 
-async function goTo(t) {
+async function goTo(t, select = null) {
   if (isPhoto()) { S.t = 0; renderReview(); return; }
-  seekNext = clamp(t, 0, Math.max(0, S.duration - 0.001));
+  seekNext = { time: clamp(t, 0, Math.max(0, S.duration - 0.001)), select };
   if (seekBusy) return;
   seekBusy = true;
   while (seekNext !== null) {
-    const x = seekNext;
+    const { time, select: target } = seekNext;
     seekNext = null;
-    await seekTo(x);
-    S.t = x;
+    const ok = await seekTo(time);
+    if (target && (!ok || seekNext || S.playing || $('s-review').hidden || target.list !== briefList)) continue;
+    if (target?.zone && target.origin !== S.sel?.track) continue;
+    S.t = time;
+    if (target?.zone) {
+      S.sel = { track: target.zone };
+    } else if (target) {
+      briefList.index = target.index;
+      S.sel = { track: briefList.items[target.index].track };
+      $('brief').textContent = 'À vérifier ' + (target.index + 1) + '/' + briefList.items.length + ' →';
+    }
     renderReview();
   }
   seekBusy = false;
@@ -1044,6 +1360,7 @@ function openReview(t) {
   time.step = 1 / S.fps;
   for (const el of document.querySelectorAll('.videoOnly')) el.hidden = isPhoto();
   $('hint').textContent = (matchMedia('(pointer: fine)').matches ? 'Clique sur' : 'Touche') + ' un visage pour le masquer ou le démasquer.';
+  setupBriefReview();
   $('stats').hidden = !DEBUG || isPhoto();
   if (DEBUG && !isPhoto()) {
     const n = S.frames.length;
@@ -1056,6 +1373,143 @@ function openReview(t) {
   goTo(t);
 }
 
+// Arbre de priorites.py et régression de temporel.py. Le score sert uniquement à la revue.
+// Un masque proposé peut protéger un visage sur cette image ou ailleurs dans la vidéo.
+function reviewCandidate(track, rows = S.raw, sample = null) {
+  let sum = 0, jumps = 0, resize = 0, change = 0, gaps = 0, last = 0, center = 0, ratio = 0, border = 0;
+  let confirmations = 0;
+  let analyses = 0, weak = 0, score = 0, width = 0, frame = 0, previous;
+  for (const [j, d] of track.dets) {
+    // Une même détection peut servir plusieurs images successives (vidéo à moins de 30 i/s).
+    if (d !== previous) {
+      if (previous) {
+        const dt = j - last;
+        const move = dt === 1 && S.reviewMoves?.[j];
+        const dx = d.x - previous.x + (d.w - previous.w)/2 - (move?.x || 0);
+        const dy = d.y - previous.y + (d.h - previous.h)/2 - (move?.y || 0);
+        jumps += Math.min(1, (Math.abs(dx) + Math.abs(dy)) / (dt * d.w));
+        resize += Math.abs(d.w - previous.w) / Math.max(d.w, previous.w);
+        change += Math.abs(d.s - previous.s);
+        gaps += Number(dt > (d.cf ? 1 : 2));
+      }
+      last = j;
+      sum += d.s;
+      center += Number(!!d.cf);
+      ratio += Math.min(2,d.h/d.w);
+      border += Number(d.x < 0 || d.y < 0 || d.x+d.w > S.W || d.y+d.h > S.H);
+      analyses++;
+      previous = d;
+      // Si YuNet retrouve aussi ce visage, proposer en priorité d'autres pistes.
+      // Ne pas compter une détection YuNet comme sa propre confirmation.
+      if (d.cf && rows[j]?.guards?.some(p =>
+        Math.abs(p.x + p.w / 2 - d.x - d.w / 2) < d.w / 2 &&
+        Math.abs(p.y + p.h / 2 - d.y - d.h / 2) < d.h / 2)) confirmations++;
+    }
+    if (d.weak) weak++;
+    score = Math.max(score, d.s);
+    if (d.w > width) { width = d.w; frame = j; }
+  }
+  const priority = analyses === 1 || (analyses <= 12 && score <= 0.66484)
+    || (analyses >= 13 && analyses <= 34 && weak / track.dets.size > 0.28348);
+  const duration = track.dets.size + (track.leading ?? TRACK.hold) + (track.trailing ?? TRACK.hold) + 2;
+  const base = width ** 2 * (1 - score) ** 3 * Math.min(30, duration) * (priority ? 2 : 1) / (1 + 4 * confirmations);
+  const steps = Math.max(1, analyses - 1);
+  const features = [Math.log(analyses), score, sum/analyses, center/analyses,
+    ratio/analyses, border/analyses, Math.min(1, confirmations), weak/track.dets.size,
+    jumps/steps, resize/steps, change/steps, gaps/steps, Math.log(width/Math.min(S.W,S.H))];
+  if (sample) sample.push(...features);
+  let z = 3.5122;
+  for (let i = 0; i < features.length; i++) z += reviewWeights[i] * features[i];
+  // Limiter l'influence du modèle et garder les grands masques persistants en vue.
+  const impact = base * Math.exp(.75 * Math.min(2, z) + 1.5 * features[12])
+    * Math.max(1, duration / 30) ** 1.25;
+  return { track, frame, impact };
+}
+
+const reviewWeights = [-.5371, -4.2844, -2.1555, -.9485, .5363, .9056, -1.4267,
+  -.1824, -.9433, -.7477, -1.0396, .0659, .0194];
+
+// Une tête immobile suit aussi la caméra. Ces rapprochements servent uniquement
+// à naviguer entre deux observations, jamais à propager le choix de l'utilisateur.
+function zoneVisits(track) {
+  const visits = [];
+  let dx, dy, votes;
+  function reset() { dx = dy = votes = 0; }
+  function step(j, sign) {
+    const m = S.reviewMoves?.[j];
+    if (m) { dx += sign * m.x; dy += sign * m.y; votes++; }
+  }
+  function match(a, b) {
+    const w = Math.min(a.w, b.w);
+    if (Math.max(a.w, b.w) > 1.35 * w) return false;
+    const x = b.x - a.x + (b.w - a.w) / 2;
+    const y = b.y - a.y + (b.h - a.h) / 2;
+    const fixed = Math.hypot(x, y);
+    if (!votes) return fixed < .25 * w;
+    const error = Math.hypot(x - dx, y - dy);
+    return votes >= 2 && Math.hypot(dx, dy) > .25 * w && error < .35 * w && error < .7 * fixed;
+  }
+  // Chercher seulement la première piste compatible dans les trois secondes voisines.
+  function neighbor(from, sign) {
+    reset();
+    for (let gap = 1; gap <= 90; gap++) {
+      const j = from + sign * gap;
+      if (!S.frames[j]) break;
+      step(sign > 0 ? j : j + 1, sign);
+      if (gap < 5) continue;
+      for (const {track: other} of S.frames[j]) {
+        if (other === track || !other.dets.has(j)) continue;
+        const edge = sign > 0 ? other.dets.keys().next().value : other.lastIdx;
+        if (edge === j && match(track.dets.get(from), other.dets.get(j))) {
+          visits.push({track: other, frame: j, camera: !!votes});
+          return;
+        }
+      }
+    }
+  }
+  neighbor(track.dets.keys().next().value, -1);
+  let last;
+  for (const [j, d] of track.dets) {
+    if (j - last >= 5) {
+      reset();
+      for (let k = last + 1; k <= j; k++) step(k, 1);
+      if (match(track.dets.get(last), d)) {
+        visits.push({track, frame: last, camera: !!votes}, {track, frame: j, camera: !!votes});
+      }
+    }
+    last = j;
+  }
+  neighbor(last, 1);
+  return visits;
+}
+
+let briefList = null;
+function setupBriefReview() {
+  const button = $('brief');
+  if (!button) return;
+  button.hidden = true;
+  if (isPhoto()) return;
+  const items = [];
+  for (const track of S.tracks) {
+    const item = reviewCandidate(track);
+    // Même limite que le banc. Éviter de trier des milliers de suivis dans une foule.
+    const index = items.findIndex((other) => other.impact < item.impact);
+    if (index >= 0) items.splice(index, 0, item);
+    else if (items.length < 5) items.push(item);
+    if (items.length > 5) items.pop();
+  }
+  briefList = { items, index: -1 };
+  button.hidden = !items.length;
+  button.textContent = 'À vérifier (' + items.length + ') →';
+  button.onclick = () => {
+    if (seekBusy || !briefList || !items.length) return;
+    stopPlay();
+    endPeek();
+    const index = (briefList.index + 1) % items.length;
+    goTo(frameTime(items[index].frame), { list: briefList, index });
+  };
+}
+
 // Zone réellement occupée par l'image dans le canevas affiché (l'image est centrée, sans déformation).
 function drawnRect() {
   const r = view.getBoundingClientRect();
@@ -1064,8 +1518,116 @@ function drawnRect() {
   return { left: r.left + (r.width - w) / 2, top: r.top + (r.height - h) / 2, w, h, k };
 }
 
-// La frise sous l'image : un trait par visage suivi, sur la durée où il est masqué, et le curseur.
+// Grille de 64 × 36, transposée pour le format portrait. Deux mots de 32 bits
+// par ligne. Le OU compte un recouvrement une seule fois, sans lire l'image.
+function inMask(b, px, py) {
+  const r = b.stable || b;
+  if (!b.corners) return inside(r, px, py);
+  const x = px - Math.floor(r.x), y = py - Math.floor(r.y);
+  const w = Math.ceil(r.w) + 1, h = Math.ceil(r.h) + 1;
+  if (x < 0 || y < 0 || x > w || y > h) return false;
+  const radius = b.corners[y < h/2 ? (x < w/2 ? 0 : 1) : (x < w/2 ? 3 : 2)];
+  const dx = radius - Math.min(x, w - x), dy = radius - Math.min(y, h - y);
+  return dx <= 0 || dy <= 0 || dx*dx + dy*dy <= radius*radius;
+}
+
+function maskDensity() {
+  const grid = new Uint32Array(72);
+  const portrait = S.H > S.W;
+  const sx = 64 / Math.max(S.W, S.H), sy = 36 / Math.min(S.W, S.H);
+  function mark(r, box) {
+    const x = Math.floor(portrait ? r.y : r.x), y = Math.floor(portrait ? r.x : r.y);
+    const a = clamp(Math.round(x * sx), 0, 64);
+    const b = clamp(Math.round((x + Math.ceil(portrait ? r.h : r.w) + 1) * sx), 0, 64);
+    if (b <= a) return;
+    const start = Math.max(0, Math.round(y * sy));
+    const end = Math.min(36, Math.round((y + Math.ceil(portrait ? r.w : r.h) + 1) * sy));
+    if (box?.corners) {
+      for (let row = start; row < end; row++) {
+        const cy = (row + .5) / sy;
+        for (let col = a; col < b; col++) {
+          const cx = (col + .5) / sx;
+          if (inMask(box, portrait ? cy : cx, portrait ? cx : cy)) {
+            grid[2 * row + (col >>> 5)] |= 1 << (col & 31);
+          }
+        }
+      }
+      return;
+    }
+    const lo = a >= 32 ? 0 : (-1 << a) & (-1 >>> Math.max(0, 32 - b));
+    const hi = b <= 32 ? 0 : (-1 << Math.max(0, a - 32)) & (-1 >>> (64 - b));
+    for (let row = start; row < end; row++) {
+      grid[2 * row] |= lo;
+      grid[2 * row + 1] |= hi;
+    }
+  }
+  const manual = S.manual.map(m => ({ m, rect: manualRect(m) }));
+  const counts = new Uint16Array(S.frames.length);
+  let peak = 0;
+  for (let j = 0; j < counts.length; j++) {
+    grid.fill(0);
+    for (const r of S.frames[j]) if (!isOff(r.track, j)) mark(r.stable || r, r);
+    if (manual.length) {
+      const t = frameTime(j);
+      for (const { m, rect } of manual) if (t >= m.t0 - 1e-3 && t <= m.t1 + 1e-3) mark(rect);
+    }
+    let count = 0;
+    for (let word of grid) {
+      // Nombre de bits à 1 par octet, puis somme des quatre octets.
+      word -= (word >>> 1) & 0x55555555;
+      word = (word & 0x33333333) + ((word >>> 2) & 0x33333333);
+      count += (((word + (word >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+    }
+    counts[j] = count;
+    if (count > counts[peak]) peak = j;
+  }
+  return { counts, peak };
+}
+
+function densityLabel(count) {
+  const percent = Math.round(100 * count / (64 * 36));
+  return count && percent === 0 ? '< 1 %' : percent + ' %';
+}
+let density = null;
+const peakButton = $('densityPeak');
+if (peakButton) peakButton.onclick = () => {
+  if (!density || isPhoto()) return;
+  stopPlay();
+  endPeek();
+  S.sel = null;
+  goTo(frameTime(density.peak));
+};
+
+// Une barre représente le maximum de son intervalle pour garder les pics brefs.
+function drawDensity(ctx, W, H) {
+  density = maskDensity();
+  const { counts, peak } = density;
+  const max = counts[peak] || 0;
+  const bins = Math.min(counts.length, Math.max(1, Math.floor(W / (4 * (window.devicePixelRatio || 1)))));
+  const step = W / bins;
+  const scale = H * .72 / Math.max(max, 2304 * .10);
+  for (let i = 0; i < bins; i++) {
+    const from = Math.floor(i * counts.length / bins), to = Math.floor((i + 1) * counts.length / bins);
+    let value = 0;
+    for (let j = from; j < to; j++) value = Math.max(value, counts[j]);
+    if (!value) continue;
+    const height = Math.max(1, Math.round(value * scale));
+    ctx.fillStyle = peak >= from && peak < to ? '#e4ff3a' : '#efede6';
+    ctx.fillRect(Math.floor(i * step), Math.round(H * .88) - height, Math.max(1, Math.floor(step * .8)), height);
+  }
+  if (peakButton) {
+    $('density').hidden = false;
+    peakButton.disabled = max === 0;
+    peakButton.textContent = 'Pic ' + densityLabel(max) + ' ↗';
+    peakButton.setAttribute('aria-label', 'Aller au pic de masquage, ' + densityLabel(max) + ' à ' + secs(frameTime(peak)));
+  }
+}
+
+// Le fond de la frise ne change que lors d'une correction ou d'un redimensionnement.
+const timelineBase = document.createElement('canvas');
+let timelineDirty = true;
 function sizeTimeline() {
+  timelineDirty = true;
   const c = $('tracks');
   const r = c.getBoundingClientRect();
   if (!r.width) return;
@@ -1081,24 +1643,31 @@ function drawTimeline() {
   const W = c.width, H = c.height;
   if (!W) return;
   ctx.clearRect(0, 0, W, H);
-  const N = Math.max(1, S.frames.length);
-  const rows = 3, rowH = Math.max(2, Math.floor(H / 6));
-  ctx.fillStyle = '#efede6';
-  S.tracks.forEach((t, i) => {
-    const idx = [...t.dets.keys()];
-    const a = Math.max(0, idx[0] - TRACK.hold), b = Math.min(N - 1, idx[idx.length - 1] + TRACK.hold);
-    const y = Math.round(H * (0.2 + 0.25 * (i % rows)));
-    // Un trait par passage masqué : les images où le masque a été retiré restent vides.
-    for (let s = a; s <= b; s++) {
-      if (isOff(t, s)) continue;
-      let e = s;
-      while (e < b && !isOff(t, e + 1)) e++;
-      ctx.fillRect(Math.floor(s / N * W), y, Math.max(2, Math.ceil((e - s + 1) / N * W)), rowH);
-      s = e;
-    }
-  });
+  if (timelineDirty || !density) {
+    timelineBase.width = W;
+    timelineBase.height = H;
+    drawDensity(timelineBase.getContext('2d'), W, H);
+    timelineDirty = false;
+  }
+  ctx.drawImage(timelineBase, 0, 0);
+  const label = densityLabel(density.counts[frameIndex(S.t)] || 0);
+  const now = $('densityNow');
+  if (now) {
+    const text = label.startsWith('<') ? label : '≈ ' + label;
+    if (now.textContent !== text) now.textContent = text;
+  }
+  $('time').setAttribute('aria-valuetext', secs(S.t) + ', image masquée à environ ' + label);
   ctx.fillStyle = '#e4ff3a';
-  for (const m of S.manual) ctx.fillRect(Math.floor(m.t0 / S.duration * W), Math.round(H * 0.85), Math.max(2, Math.ceil((m.t1 - m.t0) / S.duration * W)), rowH);
+  // Étendue du suivi sélectionné, y compris les images de garde et les positions
+  // voisines. Le trait reste visible après retrait pour faciliter la vérification.
+  const selected = S.sel?.track;
+  if (selected) {
+    const start = Math.max(0, selected.dets.keys().next().value - (selected.leading ?? TRACK.hold) - 1);
+    const end = Math.min(S.frames.length, selected.lastIdx + (selected.trailing ?? TRACK.hold) + 2);
+    ctx.fillRect(Math.floor(start / S.frames.length * W), 0,
+      Math.max(2, Math.ceil((end - start) / S.frames.length * W)), Math.max(2, H * .12));
+  }
+  for (const m of S.manual) ctx.fillRect(Math.floor(m.t0 / S.duration * W), Math.floor(H * .92), Math.max(2, Math.ceil((m.t1 - m.t0) / S.duration * W)), H);
   const x = Math.round(S.t / Math.max(0.001, S.duration) * (W - 3));
   ctx.fillRect(x, 0, 3, H);
 }
@@ -1127,6 +1696,24 @@ async function togglePlay() {
   requestAnimationFrame(tick);
 }
 
+const zoneButton = $('sameZone');
+const zoneCache = new WeakMap();
+function zoneTarget() {
+  const track = S.sel?.track;
+  if (!track || isPhoto() || S.playing || !selectedRect()) return null;
+  if (!zoneCache.has(track)) zoneCache.set(track, zoneVisits(track));
+  const visits = zoneCache.get(track);
+  const j = frameIndex(S.t);
+  return visits.find(v => v.frame > j) || visits.find(v => v.frame < j);
+}
+if (zoneButton) zoneButton.onclick = () => {
+  if (seekBusy) return;
+  const visit = zoneTarget();
+  if (!visit) return;
+  endPeek();
+  goTo(frameTime(visit.frame), {list: briefList, origin: S.sel.track, zone: visit.track});
+};
+
 // La barre jaune sous le masque sélectionné : taille et durée pour un masque ajouté, retrait pour un automatique.
 function refreshPanels() {
   const m = S.sel && S.sel.manual;
@@ -1138,6 +1725,16 @@ function refreshPanels() {
   $('mAll').classList.toggle('on', !!m && m.t0 <= 0 && m.t1 >= S.duration);
   const j = frameIndex(S.t);
   const off = tr && isOff(tr, j);
+  if (zoneButton) {
+    const visit = zoneTarget();
+    zoneButton.hidden = !visit;
+    $('densityCaption').hidden = !!visit;
+    if (visit) {
+      zoneButton.textContent = visit.frame > j ? 'Même zone →' : '← Même zone';
+      zoneButton.setAttribute('aria-label', 'Examiner un masque dans la même zone à ' + secs(frameTime(visit.frame)));
+    }
+  }
+  if ($('mPeek')) $('mPeek').hidden = !tr || off || isPhoto();
   const last = tr && tr.off[tr.off.length - 1];
   const fromHere = tr && tr.off.length && last.at !== j && !isPhoto() ? " à partir d'ici" : '';
   if ($('mOnly')) $('mOnly').hidden = !tr || off || !othersToRemove(tr, j).length;   // absent si index.html vient d'une copie plus ancienne
@@ -1151,7 +1748,10 @@ function refreshPanels() {
 
 function selectedRect() {
   if (S.sel && S.sel.manual) return manualAt(S.t).includes(S.sel.manual) ? manualRect(S.sel.manual) : null;
-  if (S.sel && S.sel.track) return (S.frames[frameIndex(S.t)] || []).find((b) => b.track === S.sel.track) || null;
+  if (S.sel && S.sel.track) {
+    const box = (S.frames[frameIndex(S.t)] || []).find((b) => b.track === S.sel.track);
+    return box?.stable || box || null;
+  }
   return null;
 }
 
@@ -1192,7 +1792,7 @@ view.addEventListener('pointerdown', (e) => {
   // 1. Un masque ajouté à la main : on le sélectionne et on peut le faire glisser.
   let m = manualAt(S.t).reverse().find((x) => inside(manualRect(x), px, py));
   // 2. Un masque automatique : on le sélectionne, pour pouvoir le retirer ou le remettre.
-  const auto = m ? null : (S.frames[frameIndex(S.t)] || []).filter((b) => inside(b, px, py)).sort((a, b) => a.w * a.h - b.w * b.h)[0];
+  const auto = m ? null : (S.frames[frameIndex(S.t)] || []).filter((b) => inMask(b, px, py)).sort((a, b) => a.w * a.h - b.w * b.h)[0];
   if (auto) {
     S.sel = { track: auto.track };
     refreshPanels();
@@ -1219,23 +1819,60 @@ view.addEventListener('pointermove', (e) => {
   renderReview();
 });
 
-for (const ev of ['pointerup', 'pointercancel']) view.addEventListener(ev, () => { drag = null; });
+for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) view.addEventListener(ev, () => {
+  if (!drag) return;
+  drag = null;
+  timelineDirty = true;
+  drawTimeline();
+});
 
 
-$('mMinus').onclick = () => { const m = selectedManual(); if (!m) return; m.size = clamp(m.size / 1.25, 0.04, 0.9); renderReview(); };
-$('mPlus').onclick = () => { const m = selectedManual(); if (!m) return; m.size = clamp(m.size * 1.25, 0.04, 0.9); renderReview(); };
+$('mMinus').onclick = () => { const m = selectedManual(); if (!m) return; m.size = clamp(m.size / 1.25, 0.04, 0.9); timelineDirty = true; renderReview(); };
+$('mPlus').onclick = () => { const m = selectedManual(); if (!m) return; m.size = clamp(m.size * 1.25, 0.04, 0.9); timelineDirty = true; renderReview(); };
 $('mAll').onclick = () => {
   const m = selectedManual();
   if (!m) return;
   const whole = m.t0 <= 0 && m.t1 >= S.duration;
+  timelineDirty = true;
   if (whole) { m.t0 = Math.max(0, S.t - 1); m.t1 = Math.min(S.duration, S.t + 1); } else { m.t0 = 0; m.t1 = S.duration; }
   refreshPanels();
   renderReview();
 };
+// Aperçu sur une seule image. Aucun retrait enregistré, aucun état de dévoilement lu par l'export.
+const peekButton = $('mPeek');
+let endPeek = () => {};
+if (peekButton) {
+  let holding = false;
+  const start = () => {
+    if (holding || seekBusy || $('s-review').hidden || peekButton.hidden || !S.sel?.track || !selectedRect()) return;
+    stopPlay();
+    holding = true;
+    drawSource(vctx);
+    paint(vctx, S.t, true, S.sel.track);
+  };
+  endPeek = () => {
+    if (!holding) return;
+    holding = false;
+    if (!$('s-review').hidden) renderReview();
+  };
+  peekButton.onpointerdown = (e) => {
+    if (!e.isPrimary || e.button !== 0) return;
+    peekButton.setPointerCapture(e.pointerId);
+    start();
+  };
+  peekButton.oncontextmenu = (e) => e.preventDefault();
+  peekButton.onkeydown = (e) => {
+    if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); if (!e.repeat) start(); }
+  };
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture', 'keyup', 'blur']) peekButton.addEventListener(ev, endPeek);
+  window.addEventListener('blur', endPeek);
+  document.addEventListener('visibilitychange', endPeek);
+}
 $('mDelete').onclick = () => {
   // Un masque remis à la main est gardé par « Garder seul » ; retiré à la main, il ne l'est plus.
   if (S.sel && S.sel.track) { const tr = S.sel.track, j = frameIndex(S.t); toggleTrack(tr, j); tr.keep = !isOff(tr, j); refreshPanels(); renderReview(); return; }
   S.manual = S.manual.filter((x) => x !== selectedManual());
+  timelineDirty = true;
   deselect();
 };
 if ($('mOnly')) $('mOnly').onclick = () => {
@@ -1248,6 +1885,7 @@ if ($('mOnly')) $('mOnly').onclick = () => {
   renderReview();
 };
 $('restoreAll').onclick = () => {
+  timelineDirty = true;
   for (const t of S.tracks) { t.off = []; t.keep = false; }
   refreshPanels();
   renderReview();
@@ -1260,14 +1898,21 @@ $('play').onclick = togglePlay;
 
 // Le bouton carré fait défiler les styles de masque.
 // Le style décor est réservé aux photos : sur une vidéo, les cases changent de gris d'une image à l'autre et attirent l'œil.
-const STYLES = [['decor', ''], ['noir', ''], ['emoji', '😶'], ['emoji', '💀'], ['emoji', '🐸']];
-const stylesHere = () => (isPhoto() ? STYLES : STYLES.filter(([st]) => st !== 'decor'));
+const STYLES = [['decor', ''], ['noir', ''], ['fondu', ''], ['emoji', '😶'], ['emoji', '💀'], ['emoji', '🐸']];
+const stylesHere = () => STYLES.filter(([st]) => st !== (isPhoto() ? 'fondu' : 'decor'));
 const showStyle = () => {
-  $('styleBtn').innerHTML = S.style === 'emoji' ? S.emoji : `<span class="sq${S.style === 'decor' ? ' decor' : ''}"></span>`;
+  const button = $('styleBtn');
+  const name = {noir:'Noir', decor:'Gris', fondu:'Fondu', emoji:S.emoji}[S.style];
+  button.title = 'Style du masque · ' + name + ' · Changer de style';
+  button.setAttribute('aria-label', button.title);
+  button.innerHTML = S.style === 'emoji' ? S.emoji : S.style === 'fondu'
+    ? '<span class="toneIcon">Fondu</span>'
+    : `<span class="sq${S.style === 'decor' ? ' decor' : ''}"></span>`;
 };
-// À chaque fichier : décor pour une photo, noir pour une vidéo. Un émoji choisi avant est gardé.
+// À chaque fichier : décor pour une photo, noir pour une vidéo. Le choix reste modifiable pendant la vérification.
 function styleDefaults() {
-  if (S.style !== 'emoji') S.style = isPhoto() ? 'decor' : 'noir';
+  if (!isPhoto()) S.style = 'noir';
+  else if (S.style !== 'emoji') S.style = 'decor';
   showStyle();
 }
 $('styleBtn').onclick = () => {
@@ -1548,6 +2193,7 @@ async function exportFast() {
 }
 
 async function exportVideo() {
+  endPeek();
   stopPlay();
   S.sel = null;
   decorLevel = new WeakMap();   // le fichier produit ne dépend pas des images regardées avant
@@ -1723,8 +2369,13 @@ function resetAll() {
   if (S.previewUrl) URL.revokeObjectURL(S.previewUrl);
   S.srcUrl = S.resultUrl = S.previewUrl = S.resultFile = S.img = S.file = null;
   S.tracks = [];
+  briefList = null;
+  if ($('brief')) $('brief').onclick = null;
   S.frames = [];
+  density = null;
+  tones.length = 0;
   S.raw = [];
+  S.reviewMoves = null;
   S.manual = [];
   S.sel = null;
   S.t = 0;
@@ -1852,7 +2503,7 @@ if (IN_APP) {
 
 // Accès aux données pour les tests : en local, ou avec ?debug (version de test de l'app Android).
 if (DEBUG) window.vesky = {
-  S, frameIndex,
+  S, frameIndex, setupBriefReview, maskDensity, stabilizeEdges, localRunner, paint, inMask,
   retrack: (o) => { Object.assign(TRACK, o); buildTracks(S.raw); },
   // Refait le tri des détections gardées de l'analyse (S.found) avec d'autres réglages, puis le suivi.
   rejudge: (o, t = {}, r = {}) => {

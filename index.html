@@ -74,7 +74,10 @@
 
 <!-- Vérification -->
 <section id="s-review" class="screen ink" hidden>
-  <p class="banner" id="hint">Touche un visage pour le masquer ou le démasquer.</p>
+  <div class="banner">
+    <span id="hint">Touche un visage pour le masquer ou le démasquer.</span>
+    <button type="button" id="brief" title="Examiner les masques qui gênent la lecture. Vérifier toute la durée du trait jaune avant de retirer un masque." hidden>À vérifier →</button>
+  </div>
   <div class="stage" id="stage">
     <canvas id="view"></canvas>
     <button class="link small" id="restoreAll" type="button" hidden></button>
@@ -82,14 +85,19 @@
       <button type="button" id="mMinus" title="Plus petit">−</button>
       <button type="button" id="mPlus" title="Plus grand">+</button>
       <button type="button" id="mAll" title="Sur toute la vidéo" class="videoOnly">∞</button>
+      <button type="button" id="mPeek" title="Maintenir pour voir sous ce masque sur cette image" class="word" hidden>Voir (tenir)</button>
       <button type="button" id="mOnly" title="Retirer les autres masques visibles ici, pour toute leur durée" class="word" hidden>Garder seul</button>
       <button type="button" id="mDelete" title="Retirer" class="sep">×</button>
     </div>
   </div>
   <div class="deck">
     <div class="timeline videoOnly" id="timeline">
+      <div class="density" id="density" hidden>
+        <span><span id="densityCaption">Image masquée</span><button type="button" id="sameZone" hidden title="Revoir cette zone à un autre moment, sans modifier les masques">Même zone →</button> <strong id="densityNow" aria-label="Part de l’image masquée"></strong></span>
+        <button type="button" id="densityPeak" title="Aller à l’image la plus masquée"></button>
+      </div>
       <button type="button" id="prev" class="step" title="Image précédente">‹</button>
-      <div class="track"><canvas id="tracks"></canvas><input type="range" id="time" min="0" max="1" step="0.01" value="0" aria-label="Position dans la vidéo"></div>
+      <div class="track"><canvas id="tracks" aria-hidden="true"></canvas><input type="range" id="time" min="0" max="1" step="0.01" value="0" aria-label="Position dans la vidéo" title="Plus la barre est haute, plus l’image est masquée"></div>
       <button type="button" id="next" class="step" title="Image suivante">›</button>
     </div>
     <div class="row">

@@ -3,7 +3,7 @@
 Base : YuNet_n de [libfacedetection.train](https://github.com/ShiqiYu/libfacedetection.train) (Shiqi Yu, BSD-3,
 `LICENSE-yunet.txt`), même famille et mêmes sorties que le YuNet d'OpenCV.
 
-`yunet.onnx` part des poids publiés (`weights/yunet_n.pth`) et a été réentraîné 40 passes sur WIDER FACE
+`yunet-complet.onnx` part des poids publiés (`weights/yunet_n.pth`) et a été réentraîné 40 passes sur WIDER FACE
 (photos de jour) et DARK FACE (photos de nuit). Recette complète : `entrainement/entrainer-nuit.sh`, après
 `entrainement/prepare-darkface.py`. 1 000 photos de DARK FACE (`entrainement/darkface-split.json`) n'ont jamais servi à
 l'entraînement et servent à la mesure.
@@ -16,6 +16,12 @@ Mesuré avec la règle du site (`entrainement/eval-faces.py`), contre l'ancien m
 | Celui-ci | 64 | 938 | 332 |
 
 Le décodage des sorties (dans `detector.js`) suit `modules/objdetect/src/face_detect.cpp` d'OpenCV.
+
+Le site et l’application Android embarquent uniquement `yunet.onnx`. Les branches des points de repère
+(`kps_8`, `kps_16`, `kps_32`) ont été retirées. Les poids des neuf sorties utilisées par Vesky sont inchangés.
+Conserver `yunet-complet.onnx` pour reconstruire les poids d’entraînement. Pour reproduire la copie embarquée
+depuis la racine du dépôt, utiliser `python entrainement/yunet-compact.py models/yunet-complet.onnx models/yunet.onnx`.
+Voir les [essais sur la détection et le classement](../entrainement/banc-reel/yunet.md).
 
 # Second modèle : CenterFace (licence MIT)
 

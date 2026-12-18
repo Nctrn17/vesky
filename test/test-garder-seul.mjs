@@ -56,6 +56,32 @@ const TOOLS = `const S = window.vesky.S, $ = (id) => document.getElementById(id)
 const fails = [];
 const check = (ok, msg) => { if (!ok) fails.push(msg); };
 
+// « Voir » ne doit modifier ni les autres cases, ni les décisions de retrait, même en cas d'interruption.
+const pos = await run(`${TOOLS}
+  $('time').value = 2.5; $('time').dispatchEvent(new Event('input')); await wait(); await wait();
+  tap(124, 869); await wait();
+  const r = $('mPeek').getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2, visible: r.width > 0 && r.height > 0 };`);
+check(pos.visible, 'bouton Voir absent');
+const pixels = () => run(`${TOOLS}
+  const ctx = view.getContext('2d');
+  const sample = (x,y) => Array.from(ctx.getImageData(x-10,y-10,20,20).data).some((v,i) => i%4 !== 3 && v > 10);
+  return { milieu: sample(124,869), petit: sample(632,1195), change: S.tracks.some(t => t.off.length || t.keep) };`);
+const covered = async () => { const p = await pixels(); return !p.milieu && !p.petit && !p.change; };
+check(await covered(), 'masques absents avant aperçu');
+const mouse = (type) => send('Input.dispatchMouseEvent', { type, x: pos.x, y: pos.y, button: 'left', clickCount: 1 });
+await mouse('mousePressed');
+const preview = await pixels();
+check(preview.milieu && !preview.petit && !preview.change, 'aperçu incorrect ' + JSON.stringify(preview));
+await mouse('mouseReleased');
+check(await covered(), 'masque absent après relâchement');
+await run(`document.getElementById('mPeek').dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));`);
+check((await pixels()).milieu, 'aperçu clavier absent');
+await run(`window.dispatchEvent(new Event('blur'));`);
+check(await covered(), 'masque absent après perte de focus');
+// Recréer les pistes avant d'en injecter de nouvelles. La sélection a déjà mis en cache les superpositions.
+await run(`${TOOLS} S.sel = null; window.vesky.retrack({});`);
+
 // Au milieu de la vidéo, les 4 visages de test2.mp4 sont masqués. On ajoute trois suivis fabriqués : un empilé sur le
 // visage moyen (même endroit, plus grand), un qui n'existe que 20 images plus loin, et un qui est loin du visage moyen
 // sur cette image mais posé dessus 10 images plus tard.
@@ -109,6 +135,44 @@ check(garde.masques.length === 5, 'masques restants après le second « Garder s
 const fin = await run(`${TOOLS} $('restoreAll').click(); await wait(); return { masques: on(), retires: S.tracks.filter((t) => t.off.length || t.keep).length };`);
 check(JSON.stringify(fin.masques) === JSON.stringify(debut.masques.concat(9003).sort((a, b) => a - b)), 'masques après « Remettre » : ' + fin.masques.join(', '));
 check(fin.retires === 0, 'il reste des retraits après « Remettre »');
+
+// Une détection répétée sur deux images reste une seule observation. Sur deux analyses
+// distinctes, le score compte. Le parcours s'arrête sur la détection la plus large.
+const parcours = await run(`${TOOLS}
+  window.vesky.retrack({});
+  S.tracks = [];
+  const add = (id, j, w, repeat, s = .9) => {
+    const d = { x: 15, y: 20, w, h: w, s }, last = repeat ? d : {...d, w:w+5};
+    const track = { id, dets: new Map([[j, d], [j+1, last]]), last, lastIdx: j+1, off: [] };
+    S.tracks.push(track);
+    for (const [i, box] of track.dets) S.frames[i].push({...box,track});
+  };
+  add(9010, 40, 300, true); add(9011, 25, 400, true); add(9012, 55, 500, false);
+  add(9013, 60, 350, false, .4);
+  add(9014, 65, 50, true); add(9015, 70, 40, true); add(9016, 80, 30, true);
+  window.vesky.setupBriefReview();
+  if (!$('brief').textContent.includes('(5)')) return 'limite de cinq masques non respectée';
+  const out = [];
+  for (let k=0;k<3;k++) {
+    $('brief').click(); await wait(); await wait();
+    out.push([J(), S.sel?.track?.id, $('maskBar').hidden, S.tracks.some(t => t.off.length || t.keep)]);
+  }
+  return out;`);
+check(JSON.stringify(parcours) === JSON.stringify([[61,9013,false,false],[25,9011,false,false],[56,9012,false,false]]), 'parcours de vérification : ' + JSON.stringify(parcours));
+
+// Isoler la piste sélectionnée pour que les autres traits de la frise ne recouvrent pas son retrait.
+const frise = await run(`${TOOLS}
+  S.tracks = [S.sel.track];
+  window.dispatchEvent(new Event('resize'));
+  const image = () => $('tracks').toDataURL();
+  const initial = image();
+  $('mDelete').click();
+  const removed = image();
+  window.dispatchEvent(new Event('resize'));
+  const same = removed === image();
+  $('restoreAll').click();
+  return initial !== removed && same && initial === image();`);
+check(frise, 'la frise ne reflète pas le retrait ou la restauration');
 
 console.log(JSON.stringify({ debut, seul, garde, fin }, null, 2));
 ws.close();

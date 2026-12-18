@@ -1,13 +1,15 @@
-# Reconstruit les poids PyTorch du modèle du site (models/yunet.onnx) pour pouvoir le réentraîner : ses fichiers
+# Reconstruit les poids PyTorch du modèle complet pour pouvoir le réentraîner : ses fichiers
 # d'entraînement sont perdus. À l'export, chaque normalisation (BN) a été fondue dans la convolution d'avant : on remet
 # ces poids fondus dans la convolution et une BN neutre derrière (à garder figée, voir entrainement/reprise.patch).
 # Vérifie à la fin que le modèle reconstruit donne les mêmes sorties que l'ONNX.
-# Usage : PYTHONPATH=<libfacedetection.train> python onnx-vers-pth.py models/yunet.onnx en-ligne.pth
+# Usage : PYTHONPATH=<libfacedetection.train> python onnx-vers-pth.py models/yunet-complet.onnx en-ligne.pth
 import sys, onnx, numpy as np, torch, onnxruntime as ort
 from onnx import numpy_helper
 from yunet_train.tasks.face import build_yunet
 src, dst = sys.argv[1], sys.argv[2]
 g = onnx.load(src).graph
+if not any(o.name.startswith('kps_') for o in g.output):
+    raise ValueError("Le réentraînement demande le graphe complet (models/yunet-complet.onnx)")
 init = {i.name: numpy_helper.to_array(i) for i in g.initializer}
 onnx_convs = [n for n in g.node if n.op_type == 'Conv']
 model = build_yunet('yunet_n'); model.eval()
