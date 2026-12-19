@@ -73,7 +73,7 @@ const DET_SIDE = 1280;        // avec l'option « aller plus vite »
 const MAX_SIDE = 1920;        // plus grand côté de la vidéo produite
 const MAX_SIDE_PHOTO = 4096;
 
-const VERSION = '2026-12-17.3';   // affichée en bas de page, pour savoir quelle version tourne sur un téléphone
+const VERSION = '2026-12-19.1';   // affichée en bas de page, pour savoir quelle version tourne sur un téléphone
 const DEBUG = location.hostname === 'localhost' || new URLSearchParams(location.search).has('debug');
 
 const hasRVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
@@ -565,7 +565,9 @@ async function scan() {
   S.fps = isPhoto() ? 1 : ANALYSIS_FPS;
   const total = isPhoto() ? 1 : Math.max(1, Math.ceil(S.duration * S.fps));
   const side = !isPhoto() && $('fast').checked ? DET_SIDE : DET_SIDE_DEEP;
-  const results = new Array(total);
+  // some() saute les cases vides des tableaux creux. Remplir toutes les cases pour contrôler chaque image.
+  const results = new Array(total).fill(null);
+  const submitted = new Uint8Array(total);
   const started = performance.now();
   S.seekFallbacks = 0;
   S.detectMs = 0;
@@ -576,8 +578,8 @@ async function scan() {
   const free = [...S.runners], waiting = [];
   const acquire = () => (free.length ? Promise.resolve(free.pop()) : new Promise((r) => waiting.push(r)));
   const tasks = [];
-  let done = 0, error = null, onRelease = null;
-  const release = (r) => { if (waiting.length) waiting.shift()(r); else free.push(r); if (onRelease) onRelease(); };
+  let done = 0, error = null;
+  const release = (r) => { if (waiting.length) waiting.shift()(r); else free.push(r); };
 
   const progress = () => {
     const pct = Math.floor(done / total * 100);
@@ -612,14 +614,15 @@ async function scan() {
     if (hi - lo > 24) sawPicture = true;
   };
   // Analyse une image (déjà dessinée sur `canvas`) et range le résultat pour les images i à j.
-  const submit = async (canvas, i, j) => {
+  const sendFrame = async (canvas, i, j) => {
+    submitted.fill(1, i, j + 1);
     if (!sawPicture) checkPicture(canvas);
     // Copie immédiate : en lecture continue, la toile repasse dans la réserve et peut recevoir une image plus récente
     // pendant qu'on attend un fil libre. Le résultat aurait alors été rangé à l'instant de l'ancienne image.
-    const shot = createImageBitmap(canvas);
+    const shot = createImageBitmap(canvas).catch(e => { error = e; return null; });
     const runner = await acquire();
-    if (job.cancelled || error) { release(runner); (await shot).close(); return; }
     const bitmap = await shot;
+    if (!bitmap || job.cancelled || error) { release(runner); bitmap?.close(); return; }
     const t0 = performance.now();
     // YuNet : sur les images de rang pair, pour que le résultat ne dépende pas de l'ordre d'arrivée des images, et sur
     // toute image qui en sert plusieurs (vidéo de moins de 30 images par seconde), déjà plus espacées dans le temps.
@@ -637,11 +640,12 @@ async function scan() {
     }, (e) => { error = e; }).finally(() => release(runner)));
   };
 
+  const submit = (canvas, i, j) => sendFrame(canvas, i, j).catch(e => { error = e; });
   if (!isPhoto()) await scanByPlayback(job, total, submit, keepForPreview, () => error);
-  if (window.diag) window.diag(`lecture en continu finie : ${((performance.now() - started) / 1000).toFixed(1)} s, ${results.filter(Boolean).length + tasks.length}/${total} images envoyées`);
+  if (window.diag) window.diag(`lecture en continu finie : ${((performance.now() - started) / 1000).toFixed(1)} s, ${submitted.reduce((sum, n) => sum + n, 0)}/${total} images envoyées`);
   // Le reste (tout, si la lecture en continu n'est pas possible) : image par image, en se positionnant sur chacune.
   for (let i = 0; i < total && !job.cancelled && !error; i++) {
-    if (results[i]) continue;
+    if (submitted[i]) continue;
     if (!isPhoto()) {
       if (!await seekSure(frameTime(i))) { error = new Error('déplacement impossible à ' + frameTime(i).toFixed(2) + ' s'); break; }
       S.seekFallbacks++;
@@ -693,7 +697,8 @@ async function scanByPlayback(job, total, submit, keepForPreview, failed) {
   });
   const frameDur = 1 / clamp(S.srcFps, 10, 120);
   const firstSlot = (t) => Math.ceil(t * S.fps - 0.5);
-  let ringPos = 0, inFlight = 0, prev = null, lastPresented = -1, lastTime = -1, lastSeen = performance.now();
+  const pending = new Set();
+  let ringPos = 0, prev = null, lastPresented = -1, lastTime = -1, lastSeen = performance.now();
   let paused = false, ended = false, stop = false;
   // Vitesse de lecture : normale au départ, ralentie dès qu'une image est sautée, relevée tant que tout passe.
   let rate = 1, sinceSkip = 0;
@@ -706,8 +711,8 @@ async function scanByPlayback(job, total, submit, keepForPreview, failed) {
     const cap = prev;
     prev = null;
     if (j < i) return;
-    inFlight++;
-    submit(cap.canvas, i, j).finally(() => { inFlight--; });
+    const task = submit(cap.canvas, i, j).finally(() => { pending.delete(task); });
+    pending.add(task);
   };
   const onFrame = (_, meta) => {
     if (stop) return;
@@ -721,19 +726,24 @@ async function scanByPlayback(job, total, submit, keepForPreview, failed) {
       // La vitesse de lecture suit le rythme de l'analyse : on ralentit quand la file s'allonge,
       // on accélère quand elle est vide. La pause n'est qu'un dernier recours.
       if (skipped) { setRate(rate * 0.75); sinceSkip = 0; }
-      else if (++sinceSkip >= 10) { sinceSkip = 0; if (inFlight > n) setRate(rate * 0.85); else if (inFlight <= 1) setRate(rate * 1.1); }
+      else if (++sinceSkip >= 10) { sinceSkip = 0; if (pending.size > n) setRate(rate * 0.85); else if (pending.size <= 1) setRate(rate * 1.1); }
       const canvas = ring[ringPos++ % ring.length];
       drawSource(canvas.getContext('2d'));
       keepForPreview(canvas);
       prev = { canvas, t };
       lastTime = t;
       lastPresented = meta.presentedFrames;
-      if (inFlight >= 2 * n + 1 && !paused) { paused = true; video.pause(); }
+      if (pending.size >= 2 * n + 1 && !paused) { paused = true; video.pause(); }
     }
     video.requestVideoFrameCallback(onFrame);
   };
   const resume = () => {
-    if (paused && !ended && !stop && !document.hidden && inFlight <= n) { paused = false; video.play().catch(() => {}); }
+    if (paused && !ended && !stop && !document.hidden && pending.size <= n) {
+      // Une pause volontaire ne compte pas dans les quatre secondes de lecture bloquée.
+      lastSeen = performance.now();
+      paused = false;
+      video.play().catch(() => {});
+    }
   };
   const onEnded = () => { ended = true; };
   const onVisibility = () => { if (document.hidden) { paused = true; video.pause(); } else resume(); };
@@ -746,6 +756,7 @@ async function scanByPlayback(job, total, submit, keepForPreview, failed) {
   video.requestVideoFrameCallback(onFrame);
   const timer = setInterval(resume, 50);
   try {
+    lastSeen = performance.now();
     await video.play();
     // Fin normale, annulation, erreur, ou plus aucune image depuis 4 s (lecture bloquée).
     while (!ended && !job.cancelled && !failed() && (paused || document.hidden || performance.now() - lastSeen < 4000)) await sleep(50);
@@ -758,6 +769,9 @@ async function scanByPlayback(job, total, submit, keepForPreview, failed) {
   video.playbackRate = 1;
   if (ended && prev) flush(S.duration + 1);
   else prev = null;
+  // Une copie en attente n'a pas encore inscrit sa détection dans tasks.
+  // Attendre ces envois avant de lancer les reprises et de vérifier la couverture.
+  await Promise.all(pending);
 }
 
 /* ---------- Suivi : une seule case par visage, d'une image à l'autre ---------- */

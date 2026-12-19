@@ -9,6 +9,24 @@ const NMS_IOU = 0.3;
 const DARK = 40;
 const NIGHT_LUT = Float32Array.from({ length: 256 }, (_, v) => Math.floor(Math.sqrt(v / 255) * 255));
 
+// Mesurer la luminosité en remplissant directement les trois plans du modèle.
+// Les éventuelles marges noires de YuNet ajoutent zéro à la somme.
+function prepare(rgba, buffer, n, bgr) {
+  let sum = 0;
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
+    const r = rgba[p], g = rgba[p + 1], b = rgba[p + 2];
+    sum += r + g + b;
+    buffer[i] = bgr ? b : r;
+    buffer[n + i] = g;
+    buffer[2 * n + i] = bgr ? r : b;
+  }
+  return sum;
+}
+
+function brighten(buffer) {
+  for (let i = 0; i < buffer.length; i++) buffer[i] = NIGHT_LUT[buffer[i]];
+}
+
 function overlap(a, b) {
   const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
   const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
@@ -76,15 +94,10 @@ export async function createDetector(base) {
     const rgba = ctx.getImageData(0, 0, pw, ph).data;
     const n = pw * ph, cols = pw / 4, rows = ph / 4, cells = cols * rows;
     const kx = sw / pw, ky = sh / ph;
-    let sum = 0;
-    for (let p = 0; p < 4 * n; p += 4) sum += rgba[p] + rgba[p + 1] + rgba[p + 2];
+    const dark = prepare(rgba, buffer, n, false) / (3 * n) < DARK;
     const found = [];
-    for (const lut of sum / (3 * n) < DARK ? [null, NIGHT_LUT] : [null]) {
-      for (let i = 0, p = 0; i < n; i++, p += 4) {
-        buffer[i] = lut ? lut[rgba[p]] : rgba[p];
-        buffer[n + i] = lut ? lut[rgba[p + 1]] : rgba[p + 1];
-        buffer[2 * n + i] = lut ? lut[rgba[p + 2]] : rgba[p + 2];
-      }
+    for (let pass = 0; pass < (dark ? 2 : 1); pass++) {
+      if (pass) brighten(buffer);
       const out = await centerSession.run({ 'input.1': new ort.Tensor('float32', buffer, [1, 3, ph, pw]) }, ['537', '538', '539']);
       const heat = out['537'].data, size = out['538'].data, shift = out['539'].data;
       for (let i = 0; i < cells; i++) {
@@ -116,17 +129,10 @@ export async function createDetector(base) {
     // telle quelle et éclaircie, et on réunit les visages trouvés : l'éclaircie révèle les visages noyés dans le noir,
     // l'originale garde les tout petits que l'éclaircissement noie dans le bruit. Mesuré sur 6 000 photos de nuit
     // annotées (DARK FACE) : visages ratés divisés par plus de 3, sans effet sur les photos de jour (entrainement/eval-nuit.py).
-    let sum = 0;
-    for (let y = 0; y < dh; y++) for (let x = 0, p = y * pw * 4; x < dw; x++, p += 4) sum += rgba[p] + rgba[p + 1] + rgba[p + 2];
-    const dark = sum / (3 * dw * dh) < DARK;
-    const passes = dark ? [null, NIGHT_LUT] : [null];
+    const dark = prepare(rgba, buffer, n, true) / (3 * dw * dh) < DARK;
     const found = [];
-    for (const lut of passes) {
-      for (let i = 0, p = 0; i < n; i++, p += 4) {   // ordre bleu, vert, rouge, comme à l'entraînement du modèle
-        buffer[i] = lut ? lut[rgba[p + 2]] : rgba[p + 2];
-        buffer[n + i] = lut ? lut[rgba[p + 1]] : rgba[p + 1];
-        buffer[2 * n + i] = lut ? lut[rgba[p]] : rgba[p];
-      }
+    for (let pass = 0; pass < (dark ? 2 : 1); pass++) {
+      if (pass) brighten(buffer);
       const out = await session.run({ input: new ort.Tensor('float32', buffer, [1, 3, ph, pw]) });
       for (const st of STRIDES) {
         const cols = pw / st;
