@@ -1,1 +1,1 @@
-New "Fondu" style for videos: the mask stays solid but takes the tones of the picture around it. The scan now stops if a frame could not be examined, instead of going on without masking it.
+Fix: on some phones, the end of an exported video stayed frozen while the masks kept moving, which could uncover a face. New "Fondu" style for videos: the mask stays solid but takes the tones of the picture around it. The scan now stops if a frame could not be examined.

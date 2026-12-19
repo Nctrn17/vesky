@@ -73,7 +73,7 @@ const DET_SIDE = 1280;        // avec l'option « aller plus vite »
 const MAX_SIDE = 1920;        // plus grand côté de la vidéo produite
 const MAX_SIDE_PHOTO = 4096;
 
-const VERSION = '2026-12-19.1';   // affichée en bas de page, pour savoir quelle version tourne sur un téléphone
+const VERSION = '2026-12-19.2';   // affichée en bas de page, pour savoir quelle version tourne sur un téléphone
 const DEBUG = location.hostname === 'localhost' || new URLSearchParams(location.search).has('debug');
 
 const hasRVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
@@ -296,10 +296,65 @@ async function localRunner() {
 // et réécrit un MP4 avec l'encodeur du téléphone (WebCodecs), sans attendre que la vidéo défile.
 // Elle est chargée dès le départ, pour qu'aucune requête ne parte une fois le fichier choisi.
 let MB = null;
+
+// Sur Android, fermer le décodeur vidéo abîme les images qu'il a déjà rendues et qui attendent encore d'être
+// dessinées : elles montrent toutes la même image. Mediabunny le ferme dès la fin du fichier, alors que les
+// dernières images sont encore en file : la fin de la vidéo exportée restait figée et les masques, eux, continuaient
+// de bouger, à côté des visages. La fermeture attend donc que toutes les images du décodeur (et leurs copies)
+// soient rendues. releaseDecoders() ferme ce qui reste une fois l'export terminé.
+const waitingDecoders = new Set();
+function releaseDecoders() {
+  for (const close of waitingDecoders) close();
+  waitingDecoders.clear();
+}
+function guardDecoderFrames() {
+  if (window.veskyDecoderGuard) return;
+  window.veskyDecoderGuard = true;
+  const Decoder = window.VideoDecoder, Frame = window.VideoFrame;
+  const owner = new WeakMap();   // image -> état du décodeur qui l'a rendue
+  const closeDecoder = Decoder.prototype.close, closeFrame = Frame.prototype.close, cloneFrame = Frame.prototype.clone;
+  const adopt = (frame, state) => { owner.set(frame, state); state.alive++; };
+  window.VideoDecoder = class extends Decoder {
+    constructor(init) {
+      const state = { alive: 0, finish: null };
+      super({ ...init, output: (frame) => { adopt(frame, state); init.output(frame); } });
+      state.decoder = this;
+      this.veskyState = state;
+    }
+    close() {
+      const state = this.veskyState;
+      if (!state.alive) { closeDecoder.call(this); return; }
+      state.finish = () => { state.finish = null; if (this.state !== 'closed') closeDecoder.call(this); };
+      waitingDecoders.add(state.finish);
+    }
+  };
+  Frame.prototype.close = function () {
+    const state = owner.get(this);
+    closeFrame.call(this);
+    if (!state) return;
+    owner.delete(this);
+    if (--state.alive === 0 && state.finish) { waitingDecoders.delete(state.finish); state.finish(); }
+  };
+  Frame.prototype.clone = function () {
+    const copy = cloneFrame.call(this), state = owner.get(this);
+    if (state) adopt(copy, state);
+    return copy;
+  };
+  // Une image construite à partir d'une autre partage la même mémoire : elle compte aussi.
+  window.VideoFrame = new Proxy(Frame, {
+    construct(target, args) {
+      const made = new target(...args), state = args[0] instanceof Frame ? owner.get(args[0]) : null;
+      if (state) adopt(made, state);
+      return made;
+    },
+  });
+}
+
 async function loadFastExport() {
   if (new URLSearchParams(location.search).has('lent')) return;
   if (!('VideoEncoder' in window) || !('VideoDecoder' in window)) return;
   try {
+    guardDecoderFrames();
     MB = await import('./vendor/mediabunny/mediabunny.min.mjs');
     // Pas MB.canEncode : il ouvre l'encodeur vidéo du téléphone pour essayer et ne le referme pas. Tant que le
     // téléphone ne l'a pas libéré, la première vidéo choisie peut être refusée. Ici, on demande sans rien ouvrir.
@@ -2196,6 +2251,7 @@ async function exportFast() {
     if (!job.cancelled) console.error(e);
   }
   if (input) try { input.dispose(); } catch { /* déjà libéré */ }
+  releaseDecoders();
   S.job = null;
   await keepAwake(false);
 

@@ -1,1 +1,1 @@
-Nouveau style « Fondu » pour les vidéos : le masque reste plein, mais prend les tons de l'image autour. L'analyse s'arrête maintenant si une image n'a pas pu être examinée, au lieu de continuer sans la masquer.
+Correction : sur certains téléphones, la fin d'une vidéo exportée restait figée pendant que les masques continuaient de bouger, ce qui pouvait découvrir un visage. Nouveau style « Fondu » pour les vidéos : le masque reste plein, mais prend les tons de l'image autour. L'analyse s'arrête maintenant si une image n'a pas pu être examinée.
