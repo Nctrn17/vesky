@@ -1,0 +1,1 @@
+New "Fondu" style for videos: the mask stays solid but takes the tones of the picture around it. The scan now stops if a frame could not be examined, instead of going on without masking it.
