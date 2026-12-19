@@ -12,6 +12,8 @@ peuvent être défaits par une IA. Un carré plein, non : il n'y a plus d'image 
 
 ## Ce que fait l'outil
 
+Sur ordinateur compatible, coche **Turbo · expérimental** avant de choisir une vidéo pour essayer le moteur accéléré. Le moteur habituel reste sélectionné par défaut et revient à chaque nouveau fichier. Turbo garde la résolution choisie avec « Mode rapide ». Il peut modifier les masques ou manquer des visages. Vérifie la vidéo entière avant de la partager. Les [mesures et limites du moteur](entrainement/banc-reel/moteur-simd.md) détaillent les essais.
+
 1. Tu choisis une vidéo ou une photo.
 2. Vesky place un masque opaque sur chaque visage détecté. Pour une vidéo, touche le carré de style une fois pour passer du noir à « Fondu ». Ce mode peint les masques en noir avant de les colorer avec les tons environnants. Les photos proposent un gris adapté au décor. Les émojis reposent toujours sur un fond noir. Voir le [comparatif des rendus](entrainement/banc-reel/rendu.md).
 3. Tu vérifies et tu ajoutes les masques manquants. En vidéo, touche un masque automatique puis maintiens « Voir (tenir) » pour regarder dessous sur l’image en pause. Il revient dès que tu relâches. Vérifie toute sa durée avant de le retirer avec ×. « Garder seul » retire pour toute leur durée les autres masques visibles sur l’image affichée, sauf notamment ceux qui passent sur le visage gardé. Les masques absents de cette image restent en place.

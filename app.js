@@ -1,6 +1,7 @@
 // vesky : masque les visages d'une vidéo ou d'une photo, entièrement dans le navigateur.
 // Aucune requête réseau après le chargement de la page (voir aussi la politique de sécurité dans _headers).
 import * as detector from './detector.js';
+import { desktopBundle } from './turbo.js';
 
 // Ouvert en http (certains navigateurs, comme Opera sur iPhone, ne passent pas tout seuls en https) : le navigateur
 // coupe alors la copie hors ligne, l'export rapide et d'autres fonctions. On repart aussitôt sur l'adresse en https.
@@ -34,7 +35,7 @@ const JUDGE = { score: 0.2, from: 0.045, darkFrom: 0.06, tinyFrom: 0.03, tinySco
 // Version des cadres attendus de detector.js et de detect-worker.js. Le téléphone garde une copie de chaque fichier
 // (sw.js) et, sur un réseau lent, peut servir une ancienne copie à côté d'un fichier neuf. Avec d'anciens cadres, judge
 // ne garderait que les petits visages : mieux vaut un outil arrêté qu'une image où il manque des masques.
-const DETECTOR = 2;
+const DETECTOR = 3;
 const MIN_SCORE = 0.3;        // en dessous, un petit visage de YuNet doit être vu deux fois de suite pour ouvrir un masque
 const SMALL_SCORE = 0.2;      // score minimal d'un petit visage de YuNet : un petit carré posé à tort gêne peu
 const RULE = { min: MIN_SCORE, small: SMALL_SCORE };
@@ -73,7 +74,8 @@ const DET_SIDE = 1280;        // avec l'option « aller plus vite »
 const MAX_SIDE = 1920;        // plus grand côté de la vidéo produite
 const MAX_SIDE_PHOTO = 4096;
 
-const VERSION = '2026-12-19.2';   // affichée en bas de page, pour savoir quelle version tourne sur un téléphone
+const VERSION = '2026-12-19.3';   // affichée en bas de page, pour savoir quelle version tourne sur un téléphone
+let turboBundle = null;
 const DEBUG = location.hostname === 'localhost' || new URLSearchParams(location.search).has('debug');
 
 const hasRVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
@@ -230,7 +232,7 @@ function startWorker() {
     let w;
     try { w = new Worker('detect-worker.js', { type: 'module' }); } catch { resolve(null); return; }
     const pending = new Map();
-    let nextId = 1, broken = null;
+    let nextId = 1, broken = null, sentTurbo = false;
     const giveUp = setTimeout(() => { w.terminate(); resolve(null); }, 20000);
     // Fil tombé en panne une fois lancé : les analyses en attente échouent tout de suite (l'analyse s'arrête
     // avec un message) au lieu de rester suspendues, et celles qui suivent aussi.
@@ -258,12 +260,14 @@ function startWorker() {
     }, 60000);
     const runner = {
       stop: () => w.terminate(),
-      detect: (bitmap, maxSide, small) => new Promise((ok, ko) => {
+      detect: (bitmap, maxSide, small, turbo = false) => new Promise((ok, ko) => {
         if (broken) { bitmap.close(); ko(broken); return; }
         const id = nextId++;
         // Un fil tué sans prévenir (mémoire du téléphone saturée) ne répond plus jamais.
         pending.set(id, { ok, ko, timer: watch(id) });
-        w.postMessage({ type: 'detect', id, bitmap, w: bitmap.width, h: bitmap.height, maxSide, minScore: KEEP_SCORE, small }, [bitmap]);
+        const bundle = turbo && !sentTurbo ? turboBundle : null;
+        w.postMessage({ type: 'detect', id, bitmap, w: bitmap.width, h: bitmap.height, maxSide, minScore: KEEP_SCORE, small, turbo, bundle }, [bitmap]);
+        if (bundle) sentTurbo = true;
       }),
     };
     w.onmessage = (e) => {
@@ -274,7 +278,13 @@ function startWorker() {
       if (!p) return;
       pending.delete(m.id);
       clearTimeout(p.timer);
-      if (m.type === 'done') p.ok(m.boxes); else p.ko(new Error(m.message));
+      if (m.type === 'done') {
+        if (DEBUG) {
+          S.turboPasses += m.accelerated || 0;
+          S.turboRechecks += m.rechecks || 0;
+        }
+        p.ok(m.boxes);
+      } else p.ko(new Error(m.message));
     };
     w.onerror = (e) => { if (window.diag) window.diag(`worker onerror : ${e.message} ${e.filename}:${e.lineno}`); clearTimeout(giveUp); resolve(null); breakDown('fil en panne'); };
     w.postMessage({ type: 'init' });
@@ -417,10 +427,15 @@ async function init() {
     const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
     const wanted = clamp(cores - 1, 1, ios ? 2 : 3);
     const noWorkers = new URLSearchParams(location.search).has('simple');
+    const desktop = !ANDROID && !ios && !navigator.userAgentData?.mobile &&
+      !/Android|Mobile|Tablet|Silk|Kindle/i.test(ua) && /Windows|Macintosh|Linux|CrOS/.test(ua);
+    const option = $('turbo');
+    if (option) option.checked = false;
     // Détecteur, export rapide et copie hors ligne se préparent en même temps ; le choix d'un fichier n'est permis
     // qu'une fois les trois prêts, pour qu'aucune requête ne parte ensuite.
-    const [workers] = await Promise.all([
+    const [workers, bundle] = await Promise.all([
       noWorkers ? [] : Promise.all(Array.from({ length: wanted }, startWorker)).then((w) => w.filter(Boolean)),
+      desktop && option && !noWorkers ? desktopBundle().catch(() => null) : null,
       loadFastExport(),
       ANDROID ? androidHello() : keepOffline(),
     ]);
@@ -430,6 +445,11 @@ async function init() {
     addEventListener('pagehide', () => { for (const r of S.runners) if (r.stop) r.stop(); });
     addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
     S.parallel = workers.length;
+    if (bundle && workers.length) {
+      turboBundle = bundle;
+      option.disabled = false;
+      $('turboOption').hidden = false;
+    }
     $('file').disabled = false;
     $('pickLabel').removeAttribute('aria-disabled');
     $('pickText').innerHTML = matchMedia('(pointer: fine)').matches ? 'Glisse une vidéo ou une photo,<br>ou clique pour choisir' : 'Choisir une vidéo<br>ou une photo';
@@ -620,6 +640,8 @@ async function scan() {
   S.fps = isPhoto() ? 1 : ANALYSIS_FPS;
   const total = isPhoto() ? 1 : Math.max(1, Math.ceil(S.duration * S.fps));
   const side = !isPhoto() && $('fast').checked ? DET_SIDE : DET_SIDE_DEEP;
+  const turbo = !isPhoto() && !!turboBundle && $('turbo').checked;
+  if (DEBUG) { S.turboPasses = 0; S.turboRechecks = 0; }
   // some() saute les cases vides des tableaux creux. Remplir toutes les cases pour contrôler chaque image.
   const results = new Array(total).fill(null);
   const submitted = new Uint8Array(total);
@@ -682,7 +704,7 @@ async function scan() {
     // YuNet : sur les images de rang pair, pour que le résultat ne dépende pas de l'ordre d'arrivée des images, et sur
     // toute image qui en sert plusieurs (vidéo de moins de 30 images par seconde), déjà plus espacées dans le temps.
     const small = isPhoto() || i % YUNET_EVERY === 0 || j > i;
-    tasks.push(runner.detect(bitmap, side, small).then((found) => {
+    tasks.push(runner.detect(bitmap, side, small, turbo).then((found) => {
       if (DEBUG) S.found.push({ found: found.map((b) => ({ ...b })), i, j, small });   // pour window.vesky.rejudge
       const boxes = judge(found);
       boxes.small = small;   // YuNet est passé sur cette image (voir linkPasses)
@@ -2455,6 +2477,7 @@ function resetAll() {
 
 function goHome() {
   resetAll();
+  if ($('turbo')) $('turbo').checked = false;
   video.removeAttribute('src');
   video.load();
   $('file').value = '';

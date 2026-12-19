@@ -41,7 +41,7 @@ function overlap(a, b) {
 // `small` : passer aussi YuNet sur cette image (app.js ne le demande pas à chaque image d'une vidéo, voir YUNET_EVERY).
 export const CENTER_SIDE = 640, CENTER_KEEP = 0.1;
 // À augmenter quand ce que renvoie detectBoth change : app.js refuse une autre version que la sienne (voir DETECTOR là-bas).
-export const DETECTOR = 2;
+export const DETECTOR = 3;
 export async function detectBoth(detect, source, sw, sh, maxSide, minScore, small) {
   const center = (await detect.center(source, sw, sh, CENTER_SIDE, CENTER_KEEP)).map((b) => ({ ...b, cf: true }));
   if (!small) return center;
@@ -98,7 +98,8 @@ export async function createDetector(base) {
     const found = [];
     for (let pass = 0; pass < (dark ? 2 : 1); pass++) {
       if (pass) brighten(buffer);
-      const out = await centerSession.run({ 'input.1': new ort.Tensor('float32', buffer, [1, 3, ph, pw]) }, ['537', '538', '539']);
+      const out = detect.turbo?.('centerface', buffer, ph, pw) ??
+        await centerSession.run({ 'input.1': new ort.Tensor('float32', buffer, [1, 3, ph, pw]) }, ['537', '538', '539']);
       const heat = out['537'].data, size = out['538'].data, shift = out['539'].data;
       for (let i = 0; i < cells; i++) {
         if (heat[i] <= minScore) continue;
@@ -133,7 +134,8 @@ export async function createDetector(base) {
     const found = [];
     for (let pass = 0; pass < (dark ? 2 : 1); pass++) {
       if (pass) brighten(buffer);
-      const out = await session.run({ input: new ort.Tensor('float32', buffer, [1, 3, ph, pw]) });
+      const out = detect.turbo?.('yunet', buffer, ph, pw) ??
+        await session.run({ input: new ort.Tensor('float32', buffer, [1, 3, ph, pw]) });
       for (const st of STRIDES) {
         const cols = pw / st;
         const cls = out['cls_' + st].data, obj = out['obj_' + st].data, box = out['bbox_' + st].data;

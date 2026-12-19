@@ -17,6 +17,11 @@ entrainement/*
 entrainement/banc-reel/*
 !entrainement/banc-reel/*.json
 !entrainement/banc-reel/*.md
+!entrainement/simd/
+entrainement/simd/*
+!entrainement/simd/*.mjs
+!entrainement/simd/*.py
+!entrainement/simd/*.c
 
 # Dossier publié, refait par node outils/build.mjs
 dist/

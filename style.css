@@ -130,6 +130,9 @@ button { font: inherit; color: inherit; }
   color: var(--mute);
 }
 .fast { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.turbo { color: var(--ink); max-width: 62ch; }
+.turbo input { flex-shrink: 0; }
+.turbo:has(:checked) b { background: var(--yellow); }
 .fast input { width: 14px; height: 14px; margin: 0; accent-color: var(--ink); }
 #version { margin-left: auto; color: var(--dim); }
 

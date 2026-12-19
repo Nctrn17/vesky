@@ -10,6 +10,7 @@ const dist = join(root, 'dist');
 const sw = readFileSync(join(root, 'sw.js'), 'utf8');
 const listed = [...sw.match(/const FILES = \[([\s\S]*?)\];/)[1].matchAll(/'([^']+)'/g)].map((m) => m[1]).filter((f) => f !== './');
 const files = [
+  'models/turbo-v1.bin',
   'index.html', 'mentions.html', 'verifier.html', '404.html', 'sw.js', '_headers', 'favicon.ico', 'icon.svg', ...listed,
   'models/LICENSE-yunet.txt', 'models/LICENSE-centerface.txt', 'vendor/fonts/LICENSE.txt', 'vendor/ort/LICENSE.txt', 'vendor/mediabunny/LICENSE.txt',
 ];

@@ -7,6 +7,8 @@ Nothing is sent to a server: no account, no analytics, no third-party file loade
 
 Live at [vesky.fr](https://vesky.fr) (French interface). Also available as an Android app.
 
+On compatible desktop browsers, select **Turbo · expérimental** before choosing a video to try the accelerated detector. The standard engine remains the default for each new file. Turbo respects the separate resolution setting. It can change masks or miss faces. Review the entire video before sharing. See the [benchmark and limitations](entrainement/banc-reel/moteur-simd.md) in French.
+
 ## Why
 
 Videos of protests and blockades are used to identify the people filmed. A blur or a mosaic
